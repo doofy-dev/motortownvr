@@ -47,6 +47,7 @@ The supplied INI uses `StabilizeAO=2` to reduce steering-wheel ghosting. Ambient
 - **Game opens in 2D.** Check `MotorTownVR.log` beside the launcher for a failed compatibility check. A game update may require a newer version of the mod.
 - **Headset shows no game.** Confirm the headset is awake and connected and that its runtime is selected for OpenXR.
 - **Reporting a problem.** Include `MotorTownVR.log`, the game version, and the OpenXR runtime you use.
+- **Reporting a crash on Windows.** Attach both `MotorTownVR.log` from beside the launcher and the crash report folder for the same run. Press **Win + R**, open `%LOCALAPPDATA%\MotorTown\Saved\Crashes`, and attach the newest `UECC-Windows-*` folder, including `UEMinidump.dmp` and `CrashContext.runtime-xml`. Copy `MotorTownVR.log` before relaunching because the next run overwrites it.
 - **Return to normal play.** Remove the launcher line from Steam's Launch Options.
 
 ## Performance comparison
