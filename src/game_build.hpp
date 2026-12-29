@@ -49,6 +49,7 @@ struct Hooks {
     std::uintptr_t slate_use_stereo_target{};
     std::uintptr_t viewport_backbuffer{};
     std::uintptr_t dynamic_rhi{};
+    std::uintptr_t d3d11_present{};
     std::uintptr_t game_frame_counter{};
     std::uintptr_t render_frame_counter{};
     std::uintptr_t frame_lag_value{};
@@ -76,6 +77,7 @@ struct Build {
     const char* failure{};
 };
 
+bool running_under_wine();
 Build resolve(const std::filesystem::path& path);
 
 }

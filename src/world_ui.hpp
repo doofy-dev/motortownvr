@@ -13,6 +13,7 @@ public:
     void reset_capture();
     bool has_capture() const { return captured_source_ != nullptr; }
     bool has_draws() const { return processed_slate_; }
+    void discard_draws() { processed_slate_ = false; }
     bool begin_slate_draw(ID3D11DeviceContext* context);
     void end_slate_draw(ID3D11DeviceContext* context);
     HRESULT initialize_panel(ID3D11Device* device, UINT width, UINT height);

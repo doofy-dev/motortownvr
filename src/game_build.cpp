@@ -232,6 +232,11 @@ constexpr Site stereo_sites[]{
          "49 8b 40 70 48 89 02 48 85 c0 74 04 f0 ff 40 08 48 8b c2 c3"}},
 };
 
+// FD3D11Viewport passes its swapchain, sync interval, and flags to IDXGISwapChain::Present.
+constexpr Pattern d3d11_present_call{
+    "48 8b 4b 68 44 8b c7 8b 55 97 48 8b 01 ff 50 40 80 7d bb 00 8b f8 74 ?? "
+    "48 8d 4d a7 ff 15 ?? ?? ?? ??"};
+
 constexpr Pattern lag_registration{
     "48 8d 15 ?? ?? ?? ?? ff 50 18 48 8b d0 48 8d 0d ?? ?? ?? ?? "
     "e8 ?? ?? ?? ?? 48 8b 0d ?? ?? ?? ?? 48 8d 05 ?? ?? ?? ?? 48 "
@@ -369,6 +374,10 @@ std::uintptr_t reference_value(const Image& image, const Pattern& pattern, std::
 
 } // namespace
 
+bool running_under_wine() {
+    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+}
+
 Build resolve(const std::filesystem::path& path) {
     Build result;
     result.failure = "Could not read the Motor Town 64-bit executable and its code sections";
@@ -411,6 +420,18 @@ Build resolve(const std::filesystem::path& path) {
         result.failure = !hooks.frame_lag_value ? "r.OneFrameThreadLag registration" :
             !hooks.instanced_stereo_value ? "vr.InstancedStereo registration" : "pre-Slate D3D11 RHI reference";
         return result;
+    }
+
+    if (!running_under_wine()) {
+        constexpr std::size_t argument_setup = 4;
+        const auto call = locate_code(image, d3d11_present_call, original ? 0x0324c724 : 0, [](auto rva) {
+            return (rva + argument_setup) % sizeof(LONG64) == 0;
+        });
+        if (!call) {
+            result.failure = "native D3D11 Present call";
+            return result;
+        }
+        hooks.d3d11_present = call + argument_setup;
     }
 
     hooks.instance_occlusion_value = integer_value(image, L"r.InstanceCulling.OcclusionCull", original ? 0x00d4decb : 0);

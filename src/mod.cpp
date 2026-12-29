@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 #ifdef _MSC_VER
 #define CALLER_ADDRESS _ReturnAddress()
@@ -99,6 +100,7 @@ struct Mod {
     settings::AOHistory ao_history = settings::AOHistory::shortened;
     bool world_ui_enabled{true};
     bool fullscreen_mirror{true};
+    bool mirror_requested{};
 #ifdef MOTORTOWN_VR_DIAGNOSTICS
     bool stereo_diagnostics_enabled{};
     bool trace_key_down{};
@@ -125,6 +127,8 @@ struct Mod {
     bool logged_output_repair{};
     bool logged_scene_mirror{};
     bool logged_mirror_failure{};
+    bool logged_context_hook_failure{};
+    bool logged_partial_ui{};
     std::uint32_t render_width{};
     std::uint32_t render_height{};
     StereoFrame serial_frame;
@@ -134,6 +138,7 @@ struct Mod {
     camera::Vector tracking_origin{};
     camera::Quaternion tracking_yaw{0, 0, 0, 1};
     std::atomic_bool saw_stereo{};
+    std::atomic_bool game_present_ready{};
 };
 
 Mod mod;
@@ -147,21 +152,22 @@ Present1 original_present1{};
 SetFullscreenState original_set_fullscreen_state{};
 ResizeTarget original_resize_target{};
 ViewportBackbuffer original_backbuffer{};
-SetRenderTargets original_set_render_targets{};
-Dispatch original_dispatch{};
-Draw original_draw{};
-DrawIndexed original_draw_indexed{};
-DrawInstanced original_draw_instanced{};
-DrawIndexedInstanced original_draw_indexed_instanced{};
-CopySubresourceRegion original_copy_region{};
+std::atomic<SetRenderTargets> original_set_render_targets{};
+std::atomic<Dispatch> original_dispatch{};
+std::atomic<Draw> original_draw{};
+std::atomic<DrawIndexed> original_draw_indexed{};
+std::atomic<DrawInstanced> original_draw_instanced{};
+std::atomic<DrawIndexedInstanced> original_draw_indexed_instanced{};
+std::atomic<CopySubresourceRegion> original_copy_region{};
 #ifdef MOTORTOWN_VR_DIAGNOSTICS
-CopySubresourceRegion1 original_copy_region1{};
-CopyResource original_copy_resource{};
+std::atomic<CopySubresourceRegion1> original_copy_region1{};
+std::atomic<CopyResource> original_copy_resource{};
 #endif
 thread_local bool inside_present{};
 thread_local bool replaying_slate{};
 
 bool exchange_slot(void** slot, void* replacement);
+void refresh_game_draws();
 
 camera::Vector position(const XrView& view) {
     const auto& p = view.pose.position;
@@ -649,6 +655,7 @@ void* slate_backbuffer(void* rhi, void** output, void* viewport) {
     std::lock_guard lock(mod.mutex);
     if (!mod.slate_context || mod.scene_frame) return result;
     begin_matching_render_frame();
+    refresh_game_draws();
     const auto* frame = current_render_frame();
     auto desktop = native_texture(*output);
     if (!desktop) return result;
@@ -718,20 +725,20 @@ void draw_scene_and_slate(ID3D11DeviceContext* context, Function draw, UINT coun
 }
 
 void STDMETHODCALLTYPE draw(ID3D11DeviceContext* context, UINT count, UINT start) {
-    draw_scene_and_slate(context, original_draw, count, start);
+    draw_scene_and_slate(context, original_draw.load(), count, start);
 }
 
 void STDMETHODCALLTYPE draw_indexed(ID3D11DeviceContext* context, UINT count, UINT start, INT base) {
-    draw_scene_and_slate(context, original_draw_indexed, count, start, base);
+    draw_scene_and_slate(context, original_draw_indexed.load(), count, start, base);
 }
 
 void STDMETHODCALLTYPE draw_instanced(ID3D11DeviceContext* context, UINT count, UINT instances, UINT start, UINT instance) {
-    draw_scene_and_slate(context, original_draw_instanced, count, instances, start, instance);
+    draw_scene_and_slate(context, original_draw_instanced.load(), count, instances, start, instance);
 }
 
 void STDMETHODCALLTYPE draw_indexed_instanced(ID3D11DeviceContext* context, UINT count, UINT instances, UINT start,
                                                INT base, UINT instance) {
-    draw_scene_and_slate(context, original_draw_indexed_instanced, count, instances, start, base, instance);
+    draw_scene_and_slate(context, original_draw_indexed_instanced.load(), count, instances, start, base, instance);
 }
 
 void STDMETHODCALLTYPE copy_region(ID3D11DeviceContext* context, ID3D11Resource* destination, UINT subresource,
@@ -744,7 +751,7 @@ void STDMETHODCALLTYPE copy_region(ID3D11DeviceContext* context, ID3D11Resource*
 #endif
         mod.stereo_output.route_copy(destination, subresource, x, y, z, source, source_subresource, region);
     }
-    original_copy_region(context, destination, subresource, x, y, z, source, source_subresource, region);
+    original_copy_region.load()(context, destination, subresource, x, y, z, source, source_subresource, region);
 }
 
 #ifdef MOTORTOWN_VR_DIAGNOSTICS
@@ -755,63 +762,91 @@ void STDMETHODCALLTYPE copy_region1(ID3D11DeviceContext1* context, ID3D11Resourc
         mod.stereo_output.trace_copy("CopySubresourceRegion1", destination, subresource, x, y,
                                      source, source_subresource, region);
     }
-    original_copy_region1(context, destination, subresource, x, y, z, source, source_subresource, region, flags);
+    original_copy_region1.load()(context, destination, subresource, x, y, z, source, source_subresource, region, flags);
 }
 
 void STDMETHODCALLTYPE copy_resource(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source) {
     if (context == mod.slate_context && !replaying_slate) {
         mod.stereo_output.trace_copy("CopyResource", destination, 0, 0, 0, source, 0, nullptr);
     }
-    original_copy_resource(context, destination, source);
+    original_copy_resource.load()(context, destination, source);
 }
 #endif
 
 void STDMETHODCALLTYPE set_render_targets(ID3D11DeviceContext* context, UINT count,
                                            ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth) {
     begin_render_work(context);
-    original_set_render_targets(context, count, targets, depth);
+    original_set_render_targets.load()(context, count, targets, depth);
 }
 
 void STDMETHODCALLTYPE dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     begin_render_work(context);
-    original_dispatch(context, x, y, z);
+    original_dispatch.load()(context, x, y, z);
+}
+
+template <class Function>
+bool hook_context_method(void** slot, Function wrapper, std::atomic<Function>& original) {
+    const auto current = std::atomic_ref<void*>(*slot).load();
+    const auto replacement = std::bit_cast<void*>(wrapper);
+    if (current == replacement) return true;
+    if (!current) return false;
+
+    DWORD protection = 0;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection)) return false;
+    original.store(std::bit_cast<Function>(current));
+    const bool installed = InterlockedCompareExchangePointer(slot, replacement, current) == current;
+    DWORD unused = 0;
+    VirtualProtect(slot, sizeof(*slot), protection, &unused);
+    return installed;
+}
+
+constexpr std::size_t draw_indexed_slot = 12;
+constexpr std::size_t draw_slot = 13;
+constexpr std::size_t draw_indexed_instanced_slot = 20;
+constexpr std::size_t draw_instanced_slot = 21;
+
+bool slate_draw_hooks_installed(ID3D11DeviceContext* context) {
+    const auto table = *reinterpret_cast<void***>(context);
+    return std::atomic_ref(table[draw_indexed_slot]).load() == std::bit_cast<void*>(&draw_indexed) &&
+           std::atomic_ref(table[draw_slot]).load() == std::bit_cast<void*>(&draw) &&
+           std::atomic_ref(table[draw_indexed_instanced_slot]).load() == std::bit_cast<void*>(&draw_indexed_instanced) &&
+           std::atomic_ref(table[draw_instanced_slot]).load() == std::bit_cast<void*>(&draw_instanced);
 }
 
 bool hook_game_draws(ID3D11DeviceContext* context) {
     auto** table = *reinterpret_cast<void***>(context);
-    original_draw_indexed = std::bit_cast<DrawIndexed>(table[12]);
-    original_draw = std::bit_cast<Draw>(table[13]);
-    original_draw_indexed_instanced = std::bit_cast<DrawIndexedInstanced>(table[20]);
-    original_draw_instanced = std::bit_cast<DrawInstanced>(table[21]);
-    original_copy_region = std::bit_cast<CopySubresourceRegion>(table[46]);
-    if (!exchange_slot(table + 12, std::bit_cast<void*>(&draw_indexed)) ||
-        !exchange_slot(table + 13, std::bit_cast<void*>(&draw)) ||
-        !exchange_slot(table + 20, std::bit_cast<void*>(&draw_indexed_instanced)) ||
-        !exchange_slot(table + 21, std::bit_cast<void*>(&draw_instanced)) ||
-        !exchange_slot(table + 46, std::bit_cast<void*>(&copy_region))) return false;
-    if (mod.render_ahead_requested) {
-        original_set_render_targets = std::bit_cast<SetRenderTargets>(table[33]);
-        original_dispatch = std::bit_cast<Dispatch>(table[41]);
-        if (!exchange_slot(table + 33, std::bit_cast<void*>(&set_render_targets)) ||
-            !exchange_slot(table + 41, std::bit_cast<void*>(&dispatch))) {
-            mod.render_ahead_requested = false;
-            log_message("Could not install the render-ahead frame boundaries");
-        }
+    if (!hook_context_method(table + draw_indexed_slot, &draw_indexed, original_draw_indexed) ||
+        !hook_context_method(table + draw_slot, &draw, original_draw) ||
+        !hook_context_method(table + draw_indexed_instanced_slot, &draw_indexed_instanced, original_draw_indexed_instanced) ||
+        !hook_context_method(table + draw_instanced_slot, &draw_instanced, original_draw_instanced) ||
+        !hook_context_method(table + 46, &copy_region, original_copy_region)) return false;
+    if (mod.render_ahead_requested &&
+        (!hook_context_method(table + 33, &set_render_targets, original_set_render_targets) ||
+         !hook_context_method(table + 41, &dispatch, original_dispatch))) {
+        if (mod.slate_context) return false;
+        mod.render_ahead_requested = false;
+        log_message("Could not install the render-ahead frame boundaries");
     }
 #ifdef MOTORTOWN_VR_DIAGNOSTICS
     if (mod.stereo_diagnostics_enabled) {
-        original_copy_resource = std::bit_cast<CopyResource>(table[47]);
-        exchange_slot(table + 47, std::bit_cast<void*>(&copy_resource));
+        hook_context_method(table + 47, &copy_resource, original_copy_resource);
         ComPtr<ID3D11DeviceContext1> extended;
         if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&extended)))) {
             auto** methods = *reinterpret_cast<void***>(extended.Get());
-            original_copy_region1 = std::bit_cast<CopySubresourceRegion1>(methods[115]);
-            exchange_slot(methods + 115, std::bit_cast<void*>(&copy_region1));
+            hook_context_method(methods + 115, &copy_region1, original_copy_region1);
         }
     }
 #endif
-    mod.slate_context = context;
     return true;
+}
+
+void refresh_game_draws() {
+    // Native D3D11 can rewrite the immediate context table when OpenXR changes its threading mode.
+    if (!mod.hooks.d3d11_present || !mod.slate_context) return;
+    if (!hook_game_draws(mod.slate_context) && !mod.logged_context_hook_failure) {
+        mod.logged_context_hook_failure = true;
+        log_message("Could not restore a native D3D11 context callback");
+    }
 }
 
 void verify_render_ahead(const StereoFrame& frame, bool complete) {
@@ -835,6 +870,11 @@ void verify_render_ahead(const StereoFrame& frame, bool complete) {
     log_message("One-frame Unreal render ahead active");
 }
 
+void request_fullscreen_mirror() {
+    mod.mirror_requested = true;
+    if (!start_fullscreen_mirror(mod.game_window)) log_message("Could not schedule the fullscreen desktop mirror");
+}
+
 void present_openxr(IDXGISwapChain* chain, UINT flags) {
     if ((flags & DXGI_PRESENT_TEST) || !mod.saw_stereo.load(std::memory_order_acquire)) return;
 
@@ -846,12 +886,19 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
         GetWindowThreadProcessId(description.OutputWindow, &pid);
         if (pid != GetCurrentProcessId() || description.BufferDesc.Width < 640) return;
         mod.game_window = description.OutputWindow;
-        if (mod.fullscreen_mirror && !start_fullscreen_mirror(mod.game_window)) {
-            log_message("Could not schedule the fullscreen desktop mirror");
-        }
+        if (mod.fullscreen_mirror && !mod.hooks.d3d11_present) request_fullscreen_mirror();
     }
     if (description.OutputWindow != mod.game_window) return;
-    mod.recording_slate.store(false, std::memory_order_release);
+    const bool captured_slate = mod.recording_slate.exchange(false, std::memory_order_acq_rel);
+    if (captured_slate && mod.hooks.d3d11_present && !slate_draw_hooks_installed(mod.slate_context)) {
+        // A native context update can remove the callbacks midway through Slate replay.
+        // Keep the capture open so OpenXR can reuse the previous complete panel image.
+        mod.xr.discard_slate_draws();
+        if (!mod.logged_partial_ui) {
+            log_message("Discarding partial headset UI captures after D3D11 replaces a draw callback");
+            mod.logged_partial_ui = true;
+        }
+    }
     if (!mod.tried_openxr) {
         mod.tried_openxr = true;
         try {
@@ -859,7 +906,8 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
             if (SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(mod.scene_mirror.initialize(device.Get()))) {
                 device->GetImmediateContext(&mod.game_context);
                 if (hook_slate_backbuffer() && hook_game_draws(mod.game_context.Get())) {
-                    mod.configured_frames = mod.xr.initialize(chain) && configure_frame_pacing();
+                    mod.slate_context = mod.game_context.Get();
+                    mod.configured_frames = mod.xr.initialize(chain, mod.hooks.d3d11_present != 0) && configure_frame_pacing();
                     if (mod.configured_frames && mod.world_ui_enabled)
                         log_message("Slate draws routed to a separate headset UI target");
                 } else {
@@ -930,12 +978,27 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
     mod.scene_frame.Reset();
     mod.stereo_output.reset_frame(mod.render_width, mod.render_height);
     mod.xr.poll_events();
+    refresh_game_draws();
     const auto waiting = mod.pending_frame.load(std::memory_order_acquire);
     if (waiting && !mod.xr.has_prepared_frame()) {
         if (auto* canceled = find_frame(waiting)) canceled->prepared.reset();
         mod.pending_frame.store(0, std::memory_order_release);
         mod.frame_begun.notify_all();
     }
+}
+
+HRESULT STDMETHODCALLTYPE present_from_game(IDXGISwapChain* chain, UINT sync, UINT flags) {
+    if (!mod.game_present_ready.load(std::memory_order_acquire)) return chain->Present(sync, flags);
+    static std::atomic_flag reached{};
+    if (!reached.test(std::memory_order_relaxed) && !reached.test_and_set(std::memory_order_relaxed)) {
+        log_message("First native D3D11 Present callback reached");
+    }
+    present_openxr(chain, flags);
+    const auto result = chain->Present(sync, flags);
+    // Let Unreal present a complete desktop scene before asking its window to resize.
+    if (result == S_OK && !(flags & DXGI_PRESENT_TEST) && mod.logged_scene_mirror &&
+        mod.fullscreen_mirror && !mod.mirror_requested) request_fullscreen_mirror();
+    return result;
 }
 
 HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* chain, UINT sync, UINT flags) {
@@ -1029,6 +1092,72 @@ bool hook_stereo(std::uintptr_t base) {
         exchange_slot(table + previous.slot, reinterpret_cast<void*>(base + previous.rva));
     }
     return false;
+}
+
+void* allocate_present_relay(std::uintptr_t patch_address, std::size_t size) {
+    using Allocate = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    const auto allocate = std::bit_cast<Allocate>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2"));
+    if (!allocate) return nullptr;
+
+    // A direct x64 call can reach only within a signed 32-bit displacement.
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto mask = static_cast<std::uintptr_t>(system.dwAllocationGranularity) - 1;
+    constexpr std::uintptr_t reach = 0x7fff0000;
+    const auto low = (patch_address > reach ? patch_address - reach : 0) + mask;
+    const auto high = std::min(patch_address + reach, reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress));
+    MEM_ADDRESS_REQUIREMENTS bounds{
+        reinterpret_cast<void*>(std::max(low & ~mask, reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress))),
+        reinterpret_cast<void*>((high & ~mask) - 1), 0};
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &bounds;
+    return allocate(nullptr, nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &parameter, 1);
+}
+
+bool hook_game_present(std::uintptr_t base) {
+    constexpr std::array<unsigned char, 12> original{
+        0x44, 0x8b, 0xc7, 0x8b, 0x55, 0x97, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40};
+    const auto rva = mod.hooks.d3d11_present;
+    if (!mod.hooks.code.contains(rva, original.size()) || rva % sizeof(LONG64)) return false;
+    const auto address = base + rva;
+    auto* patch = reinterpret_cast<unsigned char*>(address);
+    if (std::memcmp(patch, original.data(), original.size()) != 0) return false;
+
+    // Replay the game's two argument loads, then tail-jump to the C++ wrapper.
+    // The wrapper returns to the game's jump over the old COM dispatch.
+    unsigned char relay_code[]{0x44, 0x8b, 0xc7, 0x8b, 0x55, 0x97,
+                               0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const auto wrapper = std::bit_cast<std::uintptr_t>(&present_from_game);
+    std::memcpy(relay_code + 12, &wrapper, sizeof(wrapper));
+    auto* relay = allocate_present_relay(address, sizeof(relay_code));
+    if (!relay) return false;
+
+    const auto displacement = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(relay)) -
+                              static_cast<std::int64_t>(address + 5);
+    DWORD protection = 0;
+    std::memcpy(relay, relay_code, sizeof(relay_code));
+    if (!std::in_range<std::int32_t>(displacement) ||
+        !VirtualProtect(relay, sizeof(relay_code), PAGE_EXECUTE_READ, &protection) ||
+        !FlushInstructionCache(GetCurrentProcess(), relay, sizeof(relay_code)) ||
+        !VirtualProtect(patch, sizeof(LONG64), PAGE_EXECUTE_READWRITE, &protection)) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return false;
+    }
+
+    // Publish an aligned call rel32, jmp short, and NOP in one write.
+    std::array<unsigned char, sizeof(LONG64)> replacement{0xe8, 0, 0, 0, 0, 0xeb, 0x05, 0x90};
+    const auto relative = static_cast<std::int32_t>(displacement);
+    std::memcpy(replacement.data() + 1, &relative, sizeof(relative));
+    LONG64 expected{};
+    std::memcpy(&expected, original.data(), sizeof(expected));
+    const bool installed = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(patch),
+        std::bit_cast<LONG64>(replacement), expected) == expected;
+    if (installed) FlushInstructionCache(GetCurrentProcess(), patch, replacement.size());
+    DWORD unused = 0;
+    VirtualProtect(patch, replacement.size(), protection, &unused);
+    if (!installed) VirtualFree(relay, 0, MEM_RELEASE);
+    return installed;
 }
 
 bool hook_dxgi(HINSTANCE module) {
@@ -1169,7 +1298,8 @@ DWORD WINAPI initialize(void* module) {
     }
     mod.render_width = static_cast<UINT>(size.cx);
     mod.render_height = static_cast<UINT>(size.cy);
-    if (!hook_dxgi(static_cast<HINSTANCE>(module))) {
+    const bool wine = game::running_under_wine();
+    if (!(wine ? hook_dxgi(static_cast<HINSTANCE>(module)) : hook_game_present(base))) {
         log_message("Could not attach the D3D11 presentation callbacks");
         mod.xr.close();
         return 1;
@@ -1182,6 +1312,10 @@ DWORD WINAPI initialize(void* module) {
     log_message(build.original_build ? "Verified Motor Town stereo hooks for Steam build 27623177" :
                                        "Verified Motor Town stereo hooks by signature");
     log_message("Motor Town native stereo and D3D11 callbacks installed");
+    if (!wine) {
+        log_message("Using Motor Town's D3D11 Present call for OpenXR submission");
+        mod.game_present_ready.store(true, std::memory_order_release);
+    }
     return 0;
 }
 

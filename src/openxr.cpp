@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,7 @@ bool success(XrResult result, const char* operation) {
 
 constexpr float ui_distance = 2.2F;
 constexpr float ui_width_meters = 2.3F;
+constexpr auto ui_image_max_age = std::chrono::nanoseconds(std::chrono::milliseconds(100)).count();
 
 }
 
@@ -162,7 +164,8 @@ SIZE OpenXR::prepare(const std::filesystem::path& directory, double render_scale
     return {width * 2, height};
 }
 
-bool OpenXR::initialize(IDXGISwapChain* desktop) {
+bool OpenXR::initialize(IDXGISwapChain* desktop, bool retain_ui_on_missed_draws) {
+    retain_ui_on_missed_draws_ = retain_ui_on_missed_draws;
     if (!instance_ || !system_) return false;
     PFN_xrGetD3D11GraphicsRequirementsKHR graphics_requirements{};
     PFN_xrCreateSession create_session{};
@@ -252,6 +255,7 @@ void OpenXR::poll_events() {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto& change = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
             if (change.session == session_ && change.state == XR_SESSION_STATE_READY) {
+                ui_image_time_.reset();
                 auto info = xr_struct<XrSessionBeginInfo>(XR_TYPE_SESSION_BEGIN_INFO);
                 info.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 session_begun_ = running_ = success(begin_session_(session_, &info), "xrBeginSession");
@@ -387,6 +391,7 @@ bool OpenXR::capture_ui(ID3D11Texture2D* desktop, ID3D11Texture2D* scene) {
         ui_ = {};
         if (ui_swapchain_) destroy_swapchain_(ui_swapchain_);
         ui_swapchain_ = {};
+        ui_image_time_.reset();
         desktop_width_ = description.Width;
         desktop_height_ = description.Height;
         ui_desktop_format_ = description.Format;
@@ -584,9 +589,21 @@ void OpenXR::end_frame(ID3D11Texture2D* scene, bool rendered_both_eyes, [[maybe_
         D3D11_TEXTURE2D_DESC description{};
         scene->GetDesc(&description);
         present = copy_eyes(scene, description);
-        if (present && ui_.has_draws() && !ui_failed_) {
-            present_ui = copy_world_ui();
-            ui_failed_ = !present_ui;
+        if (present && !ui_failed_) {
+            if (ui_.has_draws()) {
+                present_ui = copy_world_ui();
+                ui_failed_ = !present_ui;
+                if (present_ui && retain_ui_on_missed_draws_) ui_image_time_ = frame_.predictedDisplayTime;
+            } else if (ui_.has_capture() && ui_image_time_ && frame_.predictedDisplayTime >= *ui_image_time_ &&
+                       frame_.predictedDisplayTime - *ui_image_time_ <= ui_image_max_age) {
+                // OpenXR uses the last released image from a submitted swapchain.
+                present_ui = true;
+                static bool logged_reuse = false;
+                if (!logged_reuse) {
+                    log_message("Reusing the last OpenXR UI image through missed Slate draws");
+                    logged_reuse = true;
+                }
+            }
         }
     }
 #ifdef MOTORTOWN_VR_DIAGNOSTICS

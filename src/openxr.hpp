@@ -39,7 +39,7 @@ public:
     OpenXR();
     ~OpenXR();
     SIZE prepare(const std::filesystem::path& directory, double render_scale);
-    bool initialize(IDXGISwapChain* desktop);
+    bool initialize(IDXGISwapChain* desktop, bool retain_ui_on_missed_draws);
     void poll_events();
     const std::array<XrView, 2>* begin_frame();
     void enable_pipelined_frame_wait() { pipelined_frame_wait_ = true; }
@@ -50,6 +50,7 @@ public:
     bool capture_ui(ID3D11Texture2D* desktop, ID3D11Texture2D* scene);
     bool begin_slate_draw(ID3D11DeviceContext* context) { return ui_.begin_slate_draw(context); }
     void end_slate_draw(ID3D11DeviceContext* context) { ui_.end_slate_draw(context); }
+    void discard_slate_draws() { ui_.discard_draws(); }
 #ifdef MOTORTOWN_VR_DIAGNOSTICS
     void enable_stereo_diagnostics() { stereo_diagnostics_.emplace(); }
     bool take_stereo_trace_request() { return stereo_diagnostics_ && stereo_diagnostics_->take_trace_request(); }
@@ -98,6 +99,8 @@ private:
     bool ui_placed_{};
     bool ui_failed_{};
     bool ui_submitted_{};
+    bool retain_ui_on_missed_draws_{};
+    std::optional<XrTime> ui_image_time_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     std::uint32_t width_{};
