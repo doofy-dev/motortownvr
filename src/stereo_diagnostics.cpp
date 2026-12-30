@@ -14,6 +14,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr std::uint64_t sample_interval_ms = 125;
+constexpr std::uint64_t report_interval_ms = 1000;
+constexpr std::uint64_t max_sample_gap_ms = 4 * sample_interval_ms;
 
 bool supported_format(DXGI_FORMAT format) {
     switch (format) {
@@ -36,6 +38,7 @@ const char* resolve_name(StereoResolve resolve) {
     case StereoResolve::native_stereo: return "native stereo";
     case StereoResolve::repaired_right: return "right-eye copy repaired";
     case StereoResolve::routed_right_copy: return "right-eye copy routed";
+    case StereoResolve::separate_right: return "separate Unreal right-eye target";
     default: return "unobserved";
     }
 }
@@ -120,18 +123,22 @@ void StereoDiagnostics::read_sample(ID3D11DeviceContext* context) {
         }));
     }
     compare(*pending_);
+    if (verbose_logging_ && pending_->time >= next_pixel_report_) {
+        report("Stereo eye sample", *pending_);
+        next_pixel_report_ = pending_->time + report_interval_ms;
+    }
     if (pending_->marker_frame) {
         char event[96]{};
         std::snprintf(event, sizeof(event), "F9 stereo pixel sample (marker frame %llu)",
                       static_cast<unsigned long long>(pending_->marker_frame));
         report(event, *pending_);
     }
-    if (dark_[0] + 5 <= tiles && dark_[1] == tiles && pending_->time >= next_dark_report_) {
+    if (verbose_logging_ && dark_[0] + 5 <= tiles && dark_[1] == tiles && pending_->time >= next_dark_report_) {
         report("Possible black right eye", *pending_);
-        next_dark_report_ = pending_->time + 1000;
-        if (pending_->time >= next_dark_trace_) {
+        next_dark_report_ = pending_->time + report_interval_ms;
+        if (pending_->time >= next_trace_) {
             trace_requested_ = true;
-            next_dark_trace_ = pending_->time + 5000;
+            next_trace_ = pending_->time + 5000;
         }
     }
     previous_ = *pending_;
@@ -139,13 +146,14 @@ void StereoDiagnostics::read_sample(ID3D11DeviceContext* context) {
 }
 
 void StereoDiagnostics::compare(const Sample& sample) {
-    if (!previous_ || sample.time <= previous_->time || sample.time - previous_->time > 4 * sample_interval_ms) {
+    if (!previous_ || sample.time <= previous_->time || sample.time - previous_->time > max_sample_gap_ms) {
         comparison_frame_ = 0;
         changed_ = {};
         right_unchanged_ = 0;
         camera_speed_ = head_turn_ = 0;
         stale_samples_ = recovery_samples_ = 0;
         stale_ = false;
+        identical_right_samples_ = live_right_samples_ = 0;
         return;
     }
     changed_ = {};
@@ -170,16 +178,24 @@ void StereoDiagnostics::compare(const Sample& sample) {
         head_turn_ = 2 * std::acos(std::min(dot, 1.0)) / camera::degrees_to_radians;
     }
 
+    const bool moving_left = (camera_speed_ >= 0.8 || head_turn_ >= 1.0) && changed_[0] >= 5;
+    if (stale_right_eye_fallback_ && fallback_scene_ && previous_->frame >= fallback_first_frame_)
+        update_right_eye_fallback(sample, moving_left);
+    if (!verbose_logging_) return;
+
     // A single frozen patch or a brief disagreement can come from normal occlusion. Require
     // sustained asymmetry across several regions while the camera is moving.
-    const bool suspect = (camera_speed_ >= 0.8 || head_turn_ >= 1.0) &&
-                         changed_[0] >= 5 && changed_[1] <= 3 && right_unchanged_ >= 9;
+    const bool suspect = moving_left && changed_[1] <= 3 && right_unchanged_ >= 9;
     if (!stale_) {
         stale_samples_ = suspect ? stale_samples_ + 1 : 0;
         if (stale_samples_ == 3) {
             stale_ = true;
             recovery_samples_ = 0;
             report("Possible stale right eye", sample);
+            if (sample.time >= next_trace_) {
+                trace_requested_ = true;
+                next_trace_ = sample.time + 5000;
+            }
         }
     } else {
         recovery_samples_ = changed_[1] >= 5 ? recovery_samples_ + 1 : 0;
@@ -191,8 +207,39 @@ void StereoDiagnostics::compare(const Sample& sample) {
     }
 }
 
+void StereoDiagnostics::set_left_for_both_eyes(bool enabled) {
+    if (using_left_for_both_ == enabled) return;
+    using_left_for_both_ = enabled;
+    identical_right_samples_ = live_right_samples_ = 0;
+    log_message(enabled ? "Right-eye image frozen. Temporarily submitting the live left view to both eyes" :
+                          "Ended the temporary left-view fallback");
+}
+
+void StereoDiagnostics::update_right_eye_fallback(const Sample& sample, bool moving_left) {
+    last_fallback_sample_ = sample.time;
+    if (!using_left_for_both_) {
+        const bool frozen = moving_left && sample.eyes[1] == previous_->eyes[1];
+        identical_right_samples_ = frozen ? identical_right_samples_ + 1 : 0;
+        if (identical_right_samples_ == 4) {
+            frozen_right_ = sample.eyes[1];
+            set_left_for_both_eyes(true);
+        }
+        return;
+    }
+
+    unsigned changed = 0;
+    for (UINT tile = 0; tile < tiles; ++tile) {
+        int delta = 0;
+        for (std::size_t channel = 0; channel < frozen_right_[tile].size(); ++channel)
+            delta += std::abs(sample.eyes[1][tile][channel] - frozen_right_[tile][channel]);
+        if (delta >= 15) ++changed;
+    }
+    live_right_samples_ = changed >= 3 ? live_right_samples_ + 1 : 0;
+    if (live_right_samples_ == 2) set_left_for_both_eyes(false);
+}
+
 void StereoDiagnostics::report(const char* event, const Sample& sample) const {
-    char details[620]{};
+    char details[768]{};
     char location[100]{};
     if (sample.info.camera_meters) {
         const auto& position = *sample.info.camera_meters;
@@ -200,33 +247,92 @@ void StereoDiagnostics::report(const char* event, const Sample& sample) const {
                       position.x, position.y, position.z);
     }
     const auto head = camera::to_rotator(sample.info.head_rotation);
+    std::array<std::uint32_t, 2> checksums{2166136261U, 2166136261U};
+    for (UINT eye = 0; eye < 2; ++eye) {
+        for (const auto& patch : sample.eyes[eye]) {
+            for (const auto channel : patch) {
+                checksums[eye] = (checksums[eye] ^ static_cast<std::uint32_t>(channel)) * 16777619U;
+            }
+        }
+    }
     std::snprintf(details, sizeof(details),
-                  "%s at frame %llu (resolve %s, masks rect/pose/projection %u/%u/%u, eye copies L %u R %u). "
+                  "[%llu ms] %s at frame %llu (render %llu, resolve %s, masks rect/pose/projection %u/%u/%u, "
+                  "eye copies L %u R %u, sampled RGB checksums L %08x R %08x). "
                   "Last pixel comparison frame %llu: changed patches L %u/%u R %u/%u, unchanged R %u/%u, "
                   "near-black patches L %u/%u R %u/%u, camera %.1f m/s, head turn %.1f degrees, "
                   "head yaw %.1f pitch %.1f%s",
-                  event, static_cast<unsigned long long>(sample.frame), resolve_name(sample.info.resolve),
+                  static_cast<unsigned long long>(sample.time), event, static_cast<unsigned long long>(sample.frame),
+                  static_cast<unsigned long long>(sample.info.render_frame), resolve_name(sample.info.resolve),
                   sample.info.eye_rects, sample.info.eye_poses, sample.info.eye_projections,
-                  sample.info.backbuffer_copies[0], sample.info.backbuffer_copies[1],
+                  sample.info.backbuffer_copies[0], sample.info.backbuffer_copies[1], checksums[0], checksums[1],
                   static_cast<unsigned long long>(comparison_frame_), changed_[0], tiles, changed_[1], tiles,
                   right_unchanged_, tiles, dark_[0], tiles, dark_[1], tiles, camera_speed_, head_turn_,
                   head.yaw, head.pitch, location);
     log_message(details);
 }
 
-void StereoDiagnostics::update(ID3D11DeviceContext* context, ID3D11Texture2D* source, const StereoFrameInfo& frame) {
+void StereoDiagnostics::report_scene(ID3D11Texture2D* source, const Sample& sample, bool ready) {
+    const auto& info = sample.info;
+    const bool lost = !source || !info.viewport;
+    const bool was_lost = !last_scene_ || !last_viewport_;
+    if (source != last_scene_ || info.viewport != last_viewport_) ++reference_changes_;
+    last_scene_ = source;
+    last_viewport_ = info.viewport;
+    if (lost) ++missing_frames_;
+    if (ready && !info.resolve_target) ++missing_resolve_targets_;
+    if (info.resolve_target && info.resolve_target != source) ++mismatched_targets_;
+    if (ready) ++ready_frames_;
+
+    const bool transition = lost != was_lost && sample.time >= next_reference_report_;
+    if (!transition && sample.time < next_scene_report_) return;
+    D3D11_TEXTURE2D_DESC desc{};
+    if (source) source->GetDesc(&desc);
+    char message[512]{};
+    std::snprintf(message, sizeof(message),
+                  "[%llu ms] Scene %s (%s, game frame %llu, render frame %llu) viewport %p, resolve target %p, Slate scene %p "
+                  "%ux%u DXGI %u, eye masks %u/%u/%u. Since last report: reference changes %u, missing frames %u, "
+                  "missing resolve targets %u, resolve target mismatches %u, frames ready for OpenXR %u",
+                  static_cast<unsigned long long>(sample.time), lost ? "reference missing" : "reference available",
+                  info.scene_status ? info.scene_status : "no scene status",
+                  static_cast<unsigned long long>(info.game_frame), static_cast<unsigned long long>(info.render_frame),
+                  info.viewport, info.resolve_target, static_cast<void*>(source), desc.Width, desc.Height,
+                  static_cast<unsigned>(desc.Format), info.eye_rects, info.eye_poses, info.eye_projections,
+                  reference_changes_, missing_frames_, missing_resolve_targets_, mismatched_targets_, ready_frames_);
+    log_message(message);
+    next_scene_report_ = sample.time + report_interval_ms;
+    next_reference_report_ = sample.time + 250;
+    reference_changes_ = missing_frames_ = missing_resolve_targets_ = mismatched_targets_ = ready_frames_ = 0;
+}
+
+void StereoDiagnostics::update(ID3D11DeviceContext* context, ID3D11Texture2D* source, const StereoFrameInfo& frame, bool ready) {
     const auto now = GetTickCount64();
     Sample sample{now, ++frame_, frame};
-    const bool marker = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-    read_sample(context);
+    if (stale_right_eye_fallback_) {
+        const auto* active_scene = ready ? source : nullptr;
+        if (fallback_scene_ != active_scene || (using_left_for_both_ && now - last_fallback_sample_ > max_sample_gap_ms)) {
+            set_left_for_both_eyes(false);
+            identical_right_samples_ = live_right_samples_ = 0;
+            fallback_first_frame_ = sample.frame;
+            fallback_scene_ = active_scene;
+        }
+    }
+    const bool marker = verbose_logging_ && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     if (marker && !marker_down_) {
-        report("F9 stereo glitch marker", sample);
+        char message[128]{};
+        std::snprintf(message, sizeof(message), "[%llu ms] F9 stereo glitch marker at frame %llu (render %llu)",
+                      static_cast<unsigned long long>(now), static_cast<unsigned long long>(sample.frame),
+                      static_cast<unsigned long long>(frame.render_frame));
+        log_message(message);
         marker_frame_ = sample.frame;
+        next_scene_report_ = 0;
     }
     marker_down_ = marker;
+    if (verbose_logging_) report_scene(source, sample, ready);
+    if (!context) return;
+    read_sample(context);
 
     if (marker_frame_ && sample.frame - marker_frame_ > 6) marker_frame_ = 0;
-    if (source && !pending_ && (marker_frame_ || now >= next_sample_)) {
+    if (source && (verbose_logging_ || ready) && !pending_ && (marker_frame_ || now >= next_sample_)) {
         sample.marker_frame = marker_frame_;
         if (queue_sample(context, source, sample)) {
             marker_frame_ = 0;

@@ -33,7 +33,7 @@ class StereoBlit {
 public:
     HRESULT initialize(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& source);
     HRESULT add_target(ID3D11Texture2D* texture, DXGI_FORMAT format);
-    HRESULT draw(ID3D11DeviceContext* immediate, ID3D11Texture2D* source, std::size_t target_index);
+    HRESULT draw(ID3D11DeviceContext* immediate, ID3D11Texture2D* source, std::size_t target_index, bool use_left_for_both);
 
 private:
     HRESULT create_input_copy();

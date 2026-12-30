@@ -19,12 +19,8 @@
 #include <vector>
 
 #include "stereo_blit.hpp"
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
 #include "stereo_diagnostics.hpp"
-#endif
 #include "world_ui.hpp"
-
-struct StereoFrameInfo;
 
 class OpenXR {
 public:
@@ -51,16 +47,36 @@ public:
     bool begin_slate_draw(ID3D11DeviceContext* context) { return ui_.begin_slate_draw(context); }
     void end_slate_draw(ID3D11DeviceContext* context) { ui_.end_slate_draw(context); }
     void discard_slate_draws() { ui_.discard_draws(); }
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
-    void enable_stereo_diagnostics() { stereo_diagnostics_.emplace(); }
+    void configure_stereo_monitoring(bool verbose_logging, bool stale_right_eye_fallback) {
+        verbose_logging_ = verbose_logging;
+        if (verbose_logging || stale_right_eye_fallback)
+            stereo_diagnostics_.emplace(verbose_logging, stale_right_eye_fallback);
+    }
     bool take_stereo_trace_request() { return stereo_diagnostics_ && stereo_diagnostics_->take_trace_request(); }
-#endif
     void place_world_ui();
     void end_frame(ID3D11Texture2D* scene, bool rendered_both_eyes, const StereoFrameInfo* rendering = nullptr);
     void close();
 
 private:
     struct FrameWait;
+    struct RuntimeChecks {
+        std::uint64_t next_report{};
+        unsigned serial_waits{};
+        unsigned background_waits{};
+        unsigned background_not_ready{};
+        unsigned wait_timeouts{};
+        unsigned render_suppressed{};
+        unsigned invalid_views{};
+        unsigned scene_frames{};
+        unsigned empty_frames{};
+        unsigned new_panels{};
+        unsigned reused_panels{};
+        unsigned discarded_captures{};
+        unsigned replayed_draws{};
+        unsigned skipped_backgrounds{};
+        unsigned state_failures{};
+        WorldUi::CaptureDiagnostics last_capture;
+    };
     OpenXR& operator=(OpenXR&&);
 
     template <class Function>
@@ -71,9 +87,10 @@ private:
     void prefetch_frame();
     bool finish_session_stop();
     bool create_swapchain(const D3D11_TEXTURE2D_DESC& scene);
-    bool copy_eyes(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& description);
+    bool copy_eyes(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& description, bool use_left_for_both);
     bool create_ui_swapchain();
     bool copy_world_ui();
+    void report_runtime_checks(bool present, bool present_ui, bool reused_ui);
 
     HMODULE loader_{};
     XrInstance instance_{};
@@ -89,9 +106,9 @@ private:
     std::array<XrView, 2> views_{};
     std::vector<XrSwapchainImageD3D11KHR> images_;
     std::optional<StereoBlit> blit_;
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
     std::optional<StereoDiagnostics> stereo_diagnostics_;
-#endif
+    std::uint64_t next_eye_log_{};
+    RuntimeChecks runtime_checks_;
     WorldUi ui_;
     XrPosef ui_pose_{};
     std::uint32_t ui_width_{};
@@ -116,6 +133,7 @@ private:
     bool pipelined_frame_wait_{};
     bool in_frame_{};
     bool pose_valid_{};
+    bool verbose_logging_{};
     bool submitted_{};
     bool warned_size_{};
     XrEnvironmentBlendMode blend_mode_{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};

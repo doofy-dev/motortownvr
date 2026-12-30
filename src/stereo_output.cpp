@@ -1,10 +1,8 @@
 #include "stereo_output.hpp"
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
 #include "log.hpp"
-#include <cstdio>
-#endif
 
 #include <algorithm>
+#include <cstdio>
 
 using Microsoft::WRL::ComPtr;
 
@@ -31,13 +29,13 @@ bool replaces_scene_color(ID3D11DeviceContext* context) {
 }
 
 void StereoOutput::reset_frame(UINT width, UINT height) {
-    if (width_ != width || height_ != height) known_backbuffer_ = nullptr;
+    backbuffer_.Reset();
     width_ = width;
     height_ = height;
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
-    trace_budget_ = 0;
-    backbuffer_copies_ = {};
-#endif
+    if (verbose_logging_) {
+        trace_budget_ = 0;
+        backbuffer_copies_ = {};
+    }
     scene_finished_ = false;
     right_eye_pending_ = false;
     left_presented_ = false;
@@ -49,7 +47,6 @@ void StereoOutput::reset_frame(UINT width, UINT height) {
     scene_shader_.Reset();
 }
 
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
 void StereoOutput::start_trace() {
     trace_budget_ = 96;
     log_message("Stereo draw and copy trace begins");
@@ -68,7 +65,7 @@ void StereoOutput::trace_draw(ID3D11DeviceContext* context, UINT count) {
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     if (desc.Width < width_ / 2 || desc.Height < height_ / 2 ||
-        (desc.Format != scene_format && resource.Get() != known_backbuffer_)) return;
+        (desc.Format != scene_format && resource.Get() != backbuffer_.Get())) return;
 
     D3D11_VIEWPORT viewport{};
     D3D11_RECT scissor{};
@@ -96,7 +93,7 @@ void StereoOutput::trace_draw(ID3D11DeviceContext* context, UINT count) {
 
 void StereoOutput::trace_copy(const char* type, ID3D11Resource* destination, UINT subresource, UINT x, UINT y,
                               ID3D11Resource* source, UINT source_subresource, const D3D11_BOX* region) {
-    if (!trace_budget_ || scene_finished_ || destination != known_backbuffer_) return;
+    if (!trace_budget_ || scene_finished_ || destination != backbuffer_.Get()) return;
     char details[256]{};
     if (region) {
         std::snprintf(details, sizeof(details), "Stereo %s to backbuffer at %u,%u mip %u source %p mip %u box %u,%u-%u,%u",
@@ -109,7 +106,6 @@ void StereoOutput::trace_copy(const char* type, ID3D11Resource* destination, UIN
     log_message(details);
     --trace_budget_;
 }
-#endif
 
 bool StereoOutput::resize_target(ID3D11DeviceContext* context, D3D11_TEXTURE2D_DESC desc) {
     if (right_eye_target_ && target_width_ == desc.Width && target_height_ == desc.Height) return true;
@@ -127,7 +123,7 @@ bool StereoOutput::resize_target(ID3D11DeviceContext* context, D3D11_TEXTURE2D_D
     return true;
 }
 
-bool StereoOutput::before_draw(ID3D11DeviceContext* context) {
+bool StereoOutput::before_draw(ID3D11DeviceContext* context, SceneTarget scene_target) {
     if (scene_finished_ || saved_target_ || !width_ || width_ % 2 != 0 || !height_) return false;
 
     const auto eye_width = static_cast<float>(width_ / 2);
@@ -176,6 +172,10 @@ bool StereoOutput::before_draw(ID3D11DeviceContext* context) {
     context->PSGetShader(&shader, nullptr, nullptr);
     if (!shader || !replaces_scene_color(context)) return false;
 
+    // Loading can replace the viewport texture without changing its size.
+    // Resolve its identity on the render thread before classifying this frame's draws and copies.
+    if (!backbuffer_) backbuffer_ = scene_target();
+
     // The final right-eye blit may follow draws into an intermediate target. Record
     // its destination separately from the candidate used for left-rectangle repair.
     if (native_right &&
@@ -184,7 +184,7 @@ bool StereoOutput::before_draw(ID3D11DeviceContext* context) {
     }
 
     // A draw that samples the intermediate scene can finish the left eye before any copy.
-    if (!native_right && !left_presented_ && texture.Get() == known_backbuffer_ && scene_output_ &&
+    if (!native_right && !left_presented_ && texture.Get() == backbuffer_.Get() && scene_output_ &&
         scene_output_.Get() != texture.Get()) {
         ComPtr<ID3D11ShaderResourceView> input;
         ComPtr<ID3D11Resource> source;
@@ -196,7 +196,7 @@ bool StereoOutput::before_draw(ID3D11DeviceContext* context) {
         }
     }
 
-    if (!native_right && left_presented_ && texture.Get() != known_backbuffer_) {
+    if (!native_right && left_presented_ && texture.Get() != backbuffer_.Get()) {
         // The left output is complete. Remember the next scene output without requiring
         // both eyes to use the same intermediate texture or pixel shader.
         scene_output_ = texture;
@@ -242,33 +242,29 @@ void StereoOutput::after_draw(ID3D11DeviceContext* context) {
 }
 
 void StereoOutput::route_copy(ID3D11Resource* destination, UINT subresource, UINT& x, UINT y, UINT z,
-                              ID3D11Resource* source, UINT source_subresource, const D3D11_BOX* region) {
-    if (scene_finished_ || !known_backbuffer_ || destination != known_backbuffer_ ||
-        subresource != 0 || y != 0 || z != 0 || source_subresource != 0 ||
+                              ID3D11Resource* source, UINT source_subresource, const D3D11_BOX* region,
+                              SceneTarget scene_target) {
+    if (scene_finished_ || !width_ || !height_ || subresource != 0 || y != 0 || z != 0 || source_subresource != 0 ||
         !region || region->top != 0 || region->bottom != height_ || region->front != 0 || region->back != 1 ||
-        region->right != region->left + width_ / 2) return;
+        region->right != region->left + width_ / 2 || (x != 0 && x != width_ / 2)) return;
+    if (!backbuffer_) backbuffer_ = scene_target();
+    if (!backbuffer_ || destination != backbuffer_.Get()) return;
 
     if (x == width_ / 2) {
         copied_right_ = true;
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
-        ++backbuffer_copies_[1];
-#endif
+        if (verbose_logging_) ++backbuffer_copies_[1];
         return;
     }
-    if (x != 0 || region->left != 0) return;
+    if (region->left != 0) return;
     if (source == scene_output_.Get() && second_eye_ready_ && !copied_right_) {
         x = width_ / 2;
         copied_right_ = true;
         resolve_ = StereoResolve::routed_right_copy;
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
-        ++backbuffer_copies_[1];
-#endif
+        if (verbose_logging_) ++backbuffer_copies_[1];
         return;
     }
     if (source == scene_output_.Get() && !right_eye_pending_ && !copied_right_) left_presented_ = true;
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
-    ++backbuffer_copies_[0];
-#endif
+    if (verbose_logging_) ++backbuffer_copies_[0];
 }
 
 bool StereoOutput::before_slate(ID3D11DeviceContext* context, ID3D11Texture2D* backbuffer) {
@@ -276,12 +272,10 @@ bool StereoOutput::before_slate(ID3D11DeviceContext* context, ID3D11Texture2D* b
     backbuffer->GetDesc(&desc);
     if (desc.Width != width_ || desc.Height != height_ || desc.Format != scene_format ||
         desc.ArraySize != 1 || desc.SampleDesc.Count != 1) {
-        known_backbuffer_ = nullptr;
         return false;
     }
 
     scene_finished_ = true;
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
     if (trace_budget_) {
         char details[192]{};
         std::snprintf(details, sizeof(details), "Stereo output before Slate backbuffer %p scene %p "
@@ -290,9 +284,7 @@ bool StereoOutput::before_slate(ID3D11DeviceContext* context, ID3D11Texture2D* b
                       left_presented_, second_eye_ready_, right_eye_pending_, copied_right_);
         log_message(details);
     }
-#endif
-    const bool native_copy = copied_right_ && known_backbuffer_ == backbuffer;
-    known_backbuffer_ = backbuffer;
+    const bool native_copy = copied_right_ && backbuffer_.Get() == backbuffer;
     if (resolve_ == StereoResolve::routed_right_copy && native_copy) return true;
     if (native_copy || std::ranges::any_of(native_right_targets_, [&](const auto& seen) { return seen.Get() == backbuffer; })) {
         right_eye_pending_ = false;

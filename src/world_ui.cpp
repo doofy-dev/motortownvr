@@ -94,7 +94,13 @@ void WorldUi::reset_capture() {
     captured_source_ = nullptr;
     scene_ = nullptr;
     processed_slate_ = false;
+    if (verbose_logging_) diagnostics_ = {};
     desktop_backgrounds_.clear();
+}
+
+void WorldUi::discard_draws() {
+    processed_slate_ = false;
+    if (verbose_logging_) diagnostics_.discarded = true;
 }
 
 bool WorldUi::prepare_blend(ID3D11BlendState* source, const D3D11_BLEND_DESC& desc) {
@@ -170,7 +176,10 @@ bool WorldUi::begin_slate_draw(ID3D11DeviceContext* context) {
     }
     // The final blur composite has scene pixels baked into it. The projection layer
     // already supplies the scene behind the translucent widgets in the headset.
-    if (reads_desktop_background(context)) return false;
+    if (reads_desktop_background(context)) {
+        if (verbose_logging_) ++diagnostics_.background_skipped;
+        return false;
+    }
 
     ComPtr<ID3D11BlendState> blend;
     context->OMGetBlendState(&blend, saved_blend_factor_.data(), &saved_sample_mask_);
@@ -186,7 +195,10 @@ bool WorldUi::begin_slate_draw(ID3D11DeviceContext* context) {
         D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE))) return false;
     ComPtr<ID3D11DepthStencilState> depth;
     context->OMGetDepthStencilState(&depth, &saved_stencil_ref_);
-    if (!prepare_blend(blend.Get(), blend_desc) || !prepare_depth(depth.Get())) return false;
+    if (!prepare_blend(blend.Get(), blend_desc) || !prepare_depth(depth.Get())) {
+        if (verbose_logging_) ++diagnostics_.state_failures;
+        return false;
+    }
 
     saved_target_ = std::move(target);
     saved_depth_view_ = std::move(depth_view);
@@ -200,6 +212,7 @@ bool WorldUi::begin_slate_draw(ID3D11DeviceContext* context) {
 }
 
 void WorldUi::end_slate_draw(ID3D11DeviceContext* context) {
+    if (verbose_logging_) ++diagnostics_.replayed;
     auto* target = saved_target_.Get();
     context->OMSetRenderTargets(1, &target, saved_depth_view_.Get());
     context->OMSetBlendState(saved_blend_.Get(), saved_blend_factor_.data(), saved_sample_mask_);
@@ -262,14 +275,21 @@ HRESULT WorldUi::add_target(ID3D11Texture2D* texture, DXGI_FORMAT format) {
 }
 
 void WorldUi::draw_cursor(HWND window) {
+    if (verbose_logging_) diagnostics_.cursor = "desktop not focused";
     if (!window || GetForegroundWindow() != window) return;
     CURSORINFO cursor{};
     cursor.cbSize = sizeof(cursor);
+    if (verbose_logging_) diagnostics_.cursor = "cursor hidden or unavailable";
     if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor) return;
 
     auto position = cursor.ptScreenPos;
     RECT client{};
+    if (verbose_logging_) diagnostics_.cursor = "outside client or coordinate conversion failed";
     if (!ScreenToClient(window, &position) || !GetClientRect(window, &client) || !PtInRect(&client, position)) return;
+    if (verbose_logging_) {
+        diagnostics_.cursor_position = position;
+        diagnostics_.cursor = "client size differs from Slate backbuffer";
+    }
     if (static_cast<UINT>(client.right) != source_desc_.Width || static_cast<UINT>(client.bottom) != source_desc_.Height) return;
 
     // Draw the cursor in the same pixels as Slate before copying the panel to the headset.
@@ -280,6 +300,7 @@ void WorldUi::draw_cursor(HWND window) {
     deferred_->OMSetBlendState(cursor_blend_.Get(), nullptr, UINT_MAX);
     deferred_->PSSetShader(cursor_pixel_.Get(), nullptr, 0);
     deferred_->Draw(3, 0);
+    if (verbose_logging_) diagnostics_.cursor = "drawn in desktop client pixels";
 }
 
 HRESULT WorldUi::draw(ID3D11DeviceContext* context, std::size_t target_index, HWND window) {

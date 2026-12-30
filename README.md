@@ -46,6 +46,11 @@ The supplied INI uses `StabilizeAO=2` to reduce steering-wheel ghosting. Ambient
 
 - **Game opens in 2D.** Check `MotorTownVR.log` beside the launcher for a failed compatibility check. A game update may require a newer version of the mod.
 - **Headset shows no game.** Confirm the headset is awake and connected and that its runtime is selected for OpenXR.
+- **An eye freezes or goes black.** Set `VerboseLogging=1` under `[VR]` in `MotorTownVR.ini` and relaunch. Reproduce the issue and press **F9** while you see it. Save `MotorTownVR.log` before relaunching, then set `VerboseLogging=0` for normal play.
+- **The right eye repeatedly freezes.** Try `StaleRightEyeFallback=1` to show the live left view in both eyes until the right eye updates again. On native Windows, `RestoreD3D11Callbacks=1` refreshes stereo callbacks when D3D11's threading setter returns.
+- **Testing the separate eye fix.** With Steam build 27623177, set `SeparateRightEye=1`, `RenderAhead=0`, and `StaleRightEyeFallback=0`. Unreal renders the right-eye view into a separate texture before the mod combines both views. The extra pass can reduce FPS. Save an F9 capture if the right eye still freezes.
+- **A setting or rendering fix appears inactive.** Enable `VerboseLogging=1` and reproduce the affected scene. The log checks live hooks, desktop and headset UI dimensions, frame pacing, and the Unreal settings the mod applied. Press **F9** to include a fresh settings snapshot.
+- **Windows access violation.** Save `MotorTownVR.log` and the Unreal crash report before relaunching. Include when the crash occurred and whether Steam Overlay was enabled.
 - **Reporting a problem.** Include `MotorTownVR.log`, the game version, and the OpenXR runtime you use.
 - **Reporting a crash on Windows.** Attach both `MotorTownVR.log` from beside the launcher and the crash report folder for the same run. Press **Win + R**, open `%LOCALAPPDATA%\MotorTown\Saved\Crashes`, and attach the newest `UECC-Windows-*` folder, including `UEMinidump.dmp` and `CrashContext.runtime-xml`. Copy `MotorTownVR.log` before relaunching because the next run overwrites it.
 - **Return to normal play.** Remove the launcher line from Steam's Launch Options.
@@ -74,7 +79,6 @@ Install CMake 3.20 or newer, Ninja, the x86-64 MinGW-w64 C++ compiler, and the K
 ```bash
 cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake \
-  -DMOTORTOWN_VR_DIAGNOSTICS=OFF \
   -DMOTORTOWN_VR_OPENXR_LOADER="/path/to/openxr_loader.dll"
 cmake --build build-windows
 ```
@@ -90,8 +94,7 @@ From PowerShell in the source directory, run the following commands with your SD
 ```powershell
 cmake -S . -B build-msvc -G "Visual Studio 17 2022" -A x64 `
   "-DOPENXR_HEADERS:PATH=C:/SDKs/OpenXR-SDK/include/openxr" `
-  "-DMOTORTOWN_VR_OPENXR_LOADER:FILEPATH=C:/SDKs/OpenXR/openxr_loader.dll" `
-  -DMOTORTOWN_VR_DIAGNOSTICS=OFF
+  "-DMOTORTOWN_VR_OPENXR_LOADER:FILEPATH=C:/SDKs/OpenXR/openxr_loader.dll"
 cmake --build build-msvc --config Release
 ```
 

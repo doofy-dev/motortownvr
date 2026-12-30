@@ -189,7 +189,8 @@ HRESULT StereoBlit::add_target(ID3D11Texture2D* texture, DXGI_FORMAT format) {
     return S_OK;
 }
 
-HRESULT StereoBlit::draw(ID3D11DeviceContext* immediate, ID3D11Texture2D* source, std::size_t target_index) {
+HRESULT StereoBlit::draw(ID3D11DeviceContext* immediate, ID3D11Texture2D* source, std::size_t target_index,
+                         bool use_left_for_both) {
     if (target_index >= targets_.size()) return E_INVALIDARG;
 
     ComPtr<ID3D11ShaderResourceView> source_view;
@@ -213,7 +214,7 @@ HRESULT StereoBlit::draw(ID3D11DeviceContext* immediate, ID3D11Texture2D* source
     deferred_->RSSetViewports(1, &viewport);
     for (UINT eye = 0; eye < 2; ++eye) {
         auto* target = targets_[target_index][eye].Get();
-        auto* offset = eye_offsets_[eye].Get();
+        auto* offset = eye_offsets_[use_left_for_both ? 0 : eye].Get();
         deferred_->PSSetConstantBuffers(0, 1, &offset);
         deferred_->OMSetRenderTargets(1, &target, nullptr);
         deferred_->Draw(3, 0);

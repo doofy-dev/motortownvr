@@ -30,6 +30,20 @@ constexpr float ui_distance = 2.2F;
 constexpr float ui_width_meters = 2.3F;
 constexpr auto ui_image_max_age = std::chrono::nanoseconds(std::chrono::milliseconds(100)).count();
 
+const char* session_state_name(XrSessionState state) {
+    switch (state) {
+    case XR_SESSION_STATE_IDLE: return "idle";
+    case XR_SESSION_STATE_READY: return "ready";
+    case XR_SESSION_STATE_SYNCHRONIZED: return "synchronized";
+    case XR_SESSION_STATE_VISIBLE: return "visible";
+    case XR_SESSION_STATE_FOCUSED: return "focused";
+    case XR_SESSION_STATE_STOPPING: return "stopping";
+    case XR_SESSION_STATE_LOSS_PENDING: return "loss pending";
+    case XR_SESSION_STATE_EXITING: return "exiting";
+    default: return "unknown";
+    }
+}
+
 }
 
 struct OpenXR::FrameWait {
@@ -138,6 +152,19 @@ SIZE OpenXR::prepare(const std::filesystem::path& directory, double render_scale
 
     auto properties = xr_struct<XrSystemProperties>(XR_TYPE_SYSTEM_PROPERTIES);
     if (!success(get_properties(instance_, system_, &properties), "xrGetSystemProperties")) return {};
+    if (verbose_logging_) {
+        PFN_xrGetInstanceProperties get_instance_properties{};
+        auto runtime = xr_struct<XrInstanceProperties>(XR_TYPE_INSTANCE_PROPERTIES);
+        if (load("xrGetInstanceProperties", get_instance_properties) &&
+            success(get_instance_properties(instance_, &runtime), "xrGetInstanceProperties")) {
+            char details[384]{};
+            std::snprintf(details, sizeof(details), "OpenXR runtime %s %u.%u.%u, system %s", runtime.runtimeName,
+                          static_cast<unsigned>(XR_VERSION_MAJOR(runtime.runtimeVersion)),
+                          static_cast<unsigned>(XR_VERSION_MINOR(runtime.runtimeVersion)),
+                          static_cast<unsigned>(XR_VERSION_PATCH(runtime.runtimeVersion)), properties.systemName);
+            log_message(details);
+        }
+    }
     std::array<XrViewConfigurationView, 2> views{};
     views.fill(xr_struct<XrViewConfigurationView>(XR_TYPE_VIEW_CONFIGURATION_VIEW));
     std::uint32_t count = 0;
@@ -254,6 +281,11 @@ void OpenXR::poll_events() {
     while (poll_event_(instance_, &event) == XR_SUCCESS) {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto& change = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
+            if (verbose_logging_ && change.session == session_) {
+                char message[96]{};
+                std::snprintf(message, sizeof(message), "OpenXR session state %s", session_state_name(change.state));
+                log_message(message);
+            }
             if (change.session == session_ && change.state == XR_SESSION_STATE_READY) {
                 ui_image_time_.reset();
                 auto info = xr_struct<XrSessionBeginInfo>(XR_TYPE_SESSION_BEGIN_INFO);
@@ -272,6 +304,7 @@ void OpenXR::poll_events() {
                 if (frame_wait_) frame_wait_->stop();
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+            if (verbose_logging_) log_message("OpenXR instance loss pending");
             running_ = false;
             prepared_serial_ = 0;
             if (frame_wait_) frame_wait_->stop();
@@ -290,7 +323,17 @@ HANDLE OpenXR::duplicate_frame_wait_handle() const {
 }
 
 std::optional<XrResult> OpenXR::wait_for_frame(XrFrameState& frame) {
-    if (frame_wait_ && frame_wait_->pending) return frame_wait_->take(frame);
+    if (frame_wait_ && frame_wait_->pending) {
+        if (verbose_logging_) {
+            ++runtime_checks_.background_waits;
+            if (WaitForSingleObject(frame_wait_->ready_event.value, 0) != WAIT_OBJECT_0)
+                ++runtime_checks_.background_not_ready;
+        }
+        const auto result = frame_wait_->take(frame);
+        if (verbose_logging_ && !result) ++runtime_checks_.wait_timeouts;
+        return result;
+    }
+    if (verbose_logging_) ++runtime_checks_.serial_waits;
     frame = xr_struct<XrFrameState>(XR_TYPE_FRAME_STATE);
     const auto wait = xr_struct<XrFrameWaitInfo>(XR_TYPE_FRAME_WAIT_INFO);
     return wait_frame_(session_, &wait, &frame);
@@ -331,7 +374,10 @@ bool OpenXR::begin_runtime_frame(XrResult waited) {
 }
 
 bool OpenXR::locate_frame_views(const XrFrameState& frame, std::array<XrView, 2>& views) {
-    if (!frame.shouldRender) return false;
+    if (!frame.shouldRender) {
+        if (verbose_logging_) ++runtime_checks_.render_suppressed;
+        return false;
+    }
     auto locate = xr_struct<XrViewLocateInfo>(XR_TYPE_VIEW_LOCATE_INFO);
     locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     locate.displayTime = frame.predictedDisplayTime;
@@ -340,8 +386,10 @@ bool OpenXR::locate_frame_views(const XrFrameState& frame, std::array<XrView, 2>
     views.fill(xr_struct<XrView>(XR_TYPE_VIEW));
     std::uint32_t count = 0;
     constexpr auto valid = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
-    return success(locate_views_(session_, &locate, &state, 2, &count, views.data()), "xrLocateViews") &&
-        count == views.size() && (state.viewStateFlags & valid) == valid;
+    const bool ready = success(locate_views_(session_, &locate, &state, 2, &count, views.data()), "xrLocateViews") &&
+                       count == views.size() && (state.viewStateFlags & valid) == valid;
+    if (verbose_logging_ && !ready) ++runtime_checks_.invalid_views;
+    return ready;
 }
 
 const std::array<XrView, 2>* OpenXR::begin_frame() {
@@ -389,6 +437,14 @@ bool OpenXR::capture_ui(ID3D11Texture2D* desktop, ID3D11Texture2D* scene) {
     desktop->GetDesc(&description);
     if (description.Width != desktop_width_ || description.Height != desktop_height_ || description.Format != ui_desktop_format_) {
         ui_ = {};
+        if (verbose_logging_) {
+            ui_.enable_verbose_logging();
+            char details[144]{};
+            std::snprintf(details, sizeof(details), "Slate backbuffer changed from %ux%u DXGI %u to %ux%u DXGI %u",
+                          desktop_width_, desktop_height_, static_cast<unsigned>(ui_desktop_format_),
+                          description.Width, description.Height, static_cast<unsigned>(description.Format));
+            log_message(details);
+        }
         if (ui_swapchain_) destroy_swapchain_(ui_swapchain_);
         ui_swapchain_ = {};
         ui_image_time_.reset();
@@ -418,6 +474,12 @@ void OpenXR::place_world_ui() {
                          (left.position.y + right.position.y) * 0.5F - 0.10F,
                          (left.position.z + right.position.z) * 0.5F - std::cos(heading) * ui_distance};
     ui_placed_ = true;
+    if (verbose_logging_) {
+        char details[144]{};
+        std::snprintf(details, sizeof(details), "World-space UI anchor set to (%.3f, %.3f, %.3f) m in tracking space",
+                      ui_pose_.position.x, ui_pose_.position.y, ui_pose_.position.z);
+        log_message(details);
+    }
 }
 
 bool OpenXR::create_ui_swapchain() {
@@ -540,7 +602,7 @@ bool OpenXR::create_swapchain(const D3D11_TEXTURE2D_DESC& scene) {
     return true;
 }
 
-bool OpenXR::copy_eyes(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& description) {
+bool OpenXR::copy_eyes(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& description, bool use_left_for_both) {
     if (description.Width < 2 || description.Width % 2 != 0 || description.SampleDesc.Count != 1) return false;
     if (swapchain_ && (width_ != description.Width / 2 || height_ != description.Height ||
                        scene_format_ != description.Format)) {
@@ -565,7 +627,7 @@ bool OpenXR::copy_eyes(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& desc
     }
     bool copied = index < images_.size() && images_[index].texture;
     if (copied && blit_) {
-        const auto result = blit_->draw(context_.Get(), source, index);
+        const auto result = blit_->draw(context_.Get(), source, index, use_left_for_both);
         if (FAILED(result)) {
             log_message("OpenXR stereo format conversion failed", result);
             running_ = false;
@@ -573,22 +635,83 @@ bool OpenXR::copy_eyes(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& desc
         }
     } else if (copied) {
         for (UINT eye = 0; eye < 2; ++eye) {
-            const D3D11_BOX region{eye * width_, 0, 0, (eye + 1) * width_, height_, 1};
+            const UINT x = use_left_for_both ? 0 : eye * width_;
+            const D3D11_BOX region{x, 0, 0, x + width_, height_, 1};
             context_->CopySubresourceRegion(images_[index].texture, D3D11CalcSubresource(0, eye, 1),
                                             0, 0, 0, source, 0, &region);
+        }
+    }
+    if (copied && verbose_logging_) {
+        const auto now = GetTickCount64();
+        if (now >= next_eye_log_) {
+            auto* image = images_[index].texture;
+            D3D11_TEXTURE2D_DESC target{};
+            image->GetDesc(&target);
+            char details[384]{};
+            std::snprintf(details, sizeof(details),
+                          "[%llu ms] OpenXR eye copy from scene %p (L x=0, R x=%u, %ux%u per eye, DXGI %u) "
+                          "to image %u texture %p (L slice 0, R slice 1, %ux%u, %u slices, DXGI %u) via %s",
+                          static_cast<unsigned long long>(now), static_cast<void*>(source), use_left_for_both ? 0U : width_, width_, height_,
+                          static_cast<unsigned>(description.Format), index, static_cast<void*>(image), target.Width,
+                          target.Height, target.ArraySize, static_cast<unsigned>(target.Format), blit_ ? "GPU conversion" : "direct copy");
+            log_message(details);
+            next_eye_log_ = now + 1000;
         }
     }
     return success(release_image_(swapchain_, &release), "xrReleaseSwapchainImage") && copied;
 }
 
-void OpenXR::end_frame(ID3D11Texture2D* scene, bool rendered_both_eyes, [[maybe_unused]] const StereoFrameInfo* rendering) {
-    if (!in_frame_) return;
+void OpenXR::report_runtime_checks(bool present, bool present_ui, bool reused_ui) {
+    auto& checks = runtime_checks_;
+    if (present) ++checks.scene_frames;
+    else ++checks.empty_frames;
+    if (reused_ui) ++checks.reused_panels;
+    else if (present_ui) ++checks.new_panels;
+
+    if (ui_.has_capture()) {
+        const auto& capture = ui_.diagnostics();
+        checks.last_capture = capture;
+        checks.replayed_draws += capture.replayed;
+        checks.skipped_backgrounds += capture.background_skipped;
+        checks.state_failures += capture.state_failures;
+        if (capture.discarded) ++checks.discarded_captures;
+    }
+    const auto now = GetTickCount64();
+    if (now < checks.next_report) return;
+    char details[384]{};
+    std::snprintf(details, sizeof(details),
+                  "OpenXR pacing: pipelined wait requested %d, worker pending %d, serial waits %u background waits %u "
+                  "initially unready %u timed out %u, shouldRender false %u invalid views %u, scene frames %u without scene %u",
+                  pipelined_frame_wait_, frame_wait_ && frame_wait_->pending, checks.serial_waits, checks.background_waits,
+                  checks.background_not_ready, checks.wait_timeouts, checks.render_suppressed, checks.invalid_views,
+                  checks.scene_frames, checks.empty_frames);
+    log_message(details);
+    std::snprintf(details, sizeof(details),
+                  "World-space UI: desktop %ux%u panel %ux%u, fresh %u reused %u discarded %u, replayed draws %u "
+                  "excluded scene-background draws %u state failures %u, last cursor %s (%ld,%ld)",
+                  desktop_width_, desktop_height_, ui_width_, ui_height_, checks.new_panels, checks.reused_panels,
+                  checks.discarded_captures, checks.replayed_draws, checks.skipped_backgrounds, checks.state_failures,
+                  checks.last_capture.cursor, checks.last_capture.cursor_position.x, checks.last_capture.cursor_position.y);
+    log_message(details);
+    checks = {};
+    checks.next_report = now + 2000;
+}
+
+void OpenXR::end_frame(ID3D11Texture2D* scene, bool rendered_both_eyes, const StereoFrameInfo* rendering) {
+    const bool ready = in_frame_ && scene && rendered_both_eyes && pose_valid_;
+    if (stereo_diagnostics_ && rendering) stereo_diagnostics_->update(context_.Get(), scene, *rendering, ready);
+    if (!in_frame_) {
+        if (verbose_logging_ && rendering) report_runtime_checks(false, false, false);
+        return;
+    }
     bool present = false;
     bool present_ui = false;
-    if (scene && rendered_both_eyes && pose_valid_) {
+    bool reused_ui = false;
+    const bool use_left_for_both = ready && stereo_diagnostics_ && stereo_diagnostics_->use_left_for_both_eyes();
+    if (ready) {
         D3D11_TEXTURE2D_DESC description{};
         scene->GetDesc(&description);
-        present = copy_eyes(scene, description);
+        present = copy_eyes(scene, description, use_left_for_both);
         if (present && !ui_failed_) {
             if (ui_.has_draws()) {
                 present_ui = copy_world_ui();
@@ -598,6 +721,7 @@ void OpenXR::end_frame(ID3D11Texture2D* scene, bool rendered_both_eyes, [[maybe_
                        frame_.predictedDisplayTime - *ui_image_time_ <= ui_image_max_age) {
                 // OpenXR uses the last released image from a submitted swapchain.
                 present_ui = true;
+                reused_ui = true;
                 static bool logged_reuse = false;
                 if (!logged_reuse) {
                     log_message("Reusing the last OpenXR UI image through missed Slate draws");
@@ -606,19 +730,15 @@ void OpenXR::end_frame(ID3D11Texture2D* scene, bool rendered_both_eyes, [[maybe_
             }
         }
     }
-#ifdef MOTORTOWN_VR_DIAGNOSTICS
-    if (stereo_diagnostics_) {
-        const StereoFrameInfo empty{};
-        stereo_diagnostics_->update(context_.Get(), present ? scene : nullptr, rendering ? *rendering : empty);
-    }
-#endif
+    if (verbose_logging_ && rendering) report_runtime_checks(present, present_ui, reused_ui);
     ui_.reset_capture();
     std::array<XrCompositionLayerProjectionView, 2> projection_views{};
     for (std::uint32_t eye = 0; eye < projection_views.size(); ++eye) {
         auto& view = projection_views[eye];
+        const auto& source_view = views_[use_left_for_both ? 0 : eye];
         view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-        view.pose = views_[eye].pose;
-        view.fov = views_[eye].fov;
+        view.pose = source_view.pose;
+        view.fov = source_view.fov;
         view.subImage.swapchain = swapchain_;
         view.subImage.imageRect.extent = {static_cast<std::int32_t>(width_), static_cast<std::int32_t>(height_)};
         view.subImage.imageArrayIndex = eye;

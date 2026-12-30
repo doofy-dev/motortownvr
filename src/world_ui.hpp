@@ -9,11 +9,22 @@
 
 class WorldUi {
 public:
+    struct CaptureDiagnostics {
+        unsigned replayed{};
+        unsigned background_skipped{};
+        unsigned state_failures{};
+        bool discarded{};
+        const char* cursor{"not drawn"};
+        POINT cursor_position{};
+    };
+
     HRESULT capture(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* desktop, ID3D11Texture2D* scene);
     void reset_capture();
     bool has_capture() const { return captured_source_ != nullptr; }
     bool has_draws() const { return processed_slate_; }
-    void discard_draws() { processed_slate_ = false; }
+    void discard_draws();
+    void enable_verbose_logging() { verbose_logging_ = true; }
+    const CaptureDiagnostics& diagnostics() const { return diagnostics_; }
     bool begin_slate_draw(ID3D11DeviceContext* context);
     void end_slate_draw(ID3D11DeviceContext* context);
     HRESULT initialize_panel(ID3D11Device* device, UINT width, UINT height);
@@ -29,6 +40,8 @@ private:
     ID3D11Texture2D* captured_source_{};
     ID3D11Texture2D* scene_{};
     bool processed_slate_{};
+    bool verbose_logging_{};
+    CaptureDiagnostics diagnostics_;
     std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> desktop_backgrounds_;
     D3D11_TEXTURE2D_DESC source_desc_{};
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> slate_target_;
