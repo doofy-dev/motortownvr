@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
 namespace game {
 
@@ -26,6 +27,36 @@ struct Region {
     bool contains(std::uintptr_t address, std::size_t bytes) const {
         return address >= rva && address - rva <= size && bytes <= size - (address - rva);
     }
+};
+
+struct SeparateEyeHooks {
+    std::uintptr_t renderer_table{};
+    std::uintptr_t begin_family_method{};
+    std::uintptr_t begin_family_return{};
+    std::size_t begin_family_slot{};
+    std::uintptr_t rhi_table{};
+    std::uintptr_t create_texture_method{};
+    std::uintptr_t create_texture_return{};
+    std::size_t create_texture_slot{};
+    std::uintptr_t retire_texture_method{};
+    std::uintptr_t viewport_table{};
+    std::uintptr_t family_table{};
+    std::uintptr_t view_table{};
+    std::uintptr_t scene_table{};
+    std::uint32_t family_views{};
+    std::uint32_t family_target{};
+    std::uint32_t family_scene{};
+    std::uint32_t scene_frame{};
+    std::uint32_t view_family{};
+    std::uint32_t view_constrained{};
+    std::uint32_t view_unconstrained{};
+    std::uint32_t view_pass{};
+    std::uint32_t view_init_pass{};
+    std::uint32_t view_eye{};
+    std::uint32_t view_primary_index{};
+    std::uint32_t texture_description_size{};
+    std::uint32_t texture_width{};
+    std::uint32_t texture_reference_count{};
 };
 
 struct Hooks {
@@ -67,6 +98,7 @@ struct Hooks {
     std::uintptr_t translucency_scale_value{};
     std::uintptr_t translucency_upsample_storage{};
     std::uintptr_t reflection_quality_value{};
+    std::optional<SeparateEyeHooks> separate_eye;
 };
 
 struct Build {
@@ -75,6 +107,7 @@ struct Build {
     std::uint32_t image_size{};
     bool original_build{};
     const char* failure{};
+    const char* separate_eye_failure{};
 };
 
 bool running_under_wine();

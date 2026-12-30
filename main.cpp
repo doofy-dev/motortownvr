@@ -109,6 +109,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::cout << (build.original_build ? "Motor Town Steam build 27623177 verified.\n" :
                                              "Motor Town stereo signatures verified.\n");
+        if (build.hooks.separate_eye) std::cout << "SeparateRightEye renderer and view layout verified.\n";
+        else std::cout << "SeparateRightEye unavailable. Could not verify " << build.separate_eye_failure << ".\n";
         return 0;
     }
 

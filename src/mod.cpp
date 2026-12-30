@@ -521,9 +521,7 @@ bool configure_frame_pacing() {
     configure_shadow_overlap();
     configure_water_shadows();
     configure_translucency_resolution();
-    if (mod.tuned && !mod.hooks.mirror_distance_value) {
-        log_message("Optional performance preset skipped: its console registrations are not verified for this build");
-    } else if (mod.tuned) {
+    if (mod.tuned) {
         if (configure_value(mod.hooks.mirror_distance_value, 0.0F, 100000.0F,
                             [](float value) { return std::min(value, 600.0F); }))
             log_message("Mirror capture distance capped at 6 m");
@@ -814,9 +812,10 @@ void* create_eye_texture(void* rhi, void** output, void* commands, const void* d
     const auto caller = reinterpret_cast<std::uintptr_t>(CALLER_ADDRESS) - mod.game_base;
     const auto create = original_create_eye_texture.load();
     auto* result = create(rhi, output, commands, description);
-    if (!mod.separate_right.enabled || caller != separate_eye::create_viewport_texture_return || !output || !*output ||
+    if (!mod.separate_right.enabled || caller != mod.hooks.separate_eye->create_texture_return || !output || !*output ||
         !mod.scene_viewport.load(std::memory_order_acquire)) return result;
 
+    const auto& layout = *mod.hooks.separate_eye;
     auto& separate = mod.separate_right;
     std::lock_guard lock(separate.texture_mutex);
     if (separate.targets[separate.target_count - 1].rhi_texture ||
@@ -825,10 +824,10 @@ void* create_eye_texture(void* rhi, void** output, void* commands, const void* d
 
     // FRHITextureCreateDesc on the viewport path has no initial data. Preserve
     // the engine's flags and format, and allocate a single eye's width.
-    alignas(16) std::array<std::byte, 0x60> eye_desc;
-    std::memcpy(eye_desc.data(), description, eye_desc.size());
+    alignas(16) std::array<std::byte, 128> eye_desc;
+    std::memcpy(eye_desc.data(), description, layout.texture_description_size);
     const UINT eye_width = mod.render_width / 2;
-    std::memcpy(eye_desc.data() + 0x24, &eye_width, sizeof(eye_width));
+    std::memcpy(eye_desc.data() + layout.texture_width, &eye_width, sizeof(eye_width));
     for (std::size_t i = 0; i < separate.target_count; ++i) {
         auto& target = separate.targets[i];
         if (target.rhi_texture) continue;
@@ -840,8 +839,9 @@ void* create_eye_texture(void* rhi, void** output, void* commands, const void* d
             target.texture = std::move(native);
             log_message("SeparateRightEye allocated an independent Unreal right-eye texture");
         } else {
-            if (eye_texture && (InterlockedDecrement(&separate_eye::field<LONG>(eye_texture, 8)) & 0x3fffffff) == 0) {
-                std::bit_cast<void (*)(void*)>(mod.game_base + separate_eye::retire_texture_method)(eye_texture);
+            if (eye_texture && (InterlockedDecrement(&separate_eye::field<LONG>(
+                                    eye_texture, layout.texture_reference_count)) & 0x3fffffff) == 0) {
+                std::bit_cast<void (*)(void*)>(mod.game_base + layout.retire_texture_method)(eye_texture);
             }
             log_message("SeparateRightEye could not allocate a matching Unreal texture");
             break;
@@ -880,7 +880,7 @@ SeparateEyeTarget* queue_separate_eye(std::uint64_t number, const void* viewport
         // frame has passed its copy point even if a loading screen skipped Present.
         if (queued && queued >= rendered) continue;
         if (!target.render_target)
-            target.render_target.emplace(mod.game_base, target.rhi_texture, viewport, width, height);
+            target.render_target.emplace(target.rhi_texture, viewport, width, height);
         target.queued_frame.store(number, std::memory_order_release);
         return &target;
     }
@@ -897,13 +897,14 @@ SeparateEyeTarget* queue_separate_eye(std::uint64_t number, const void* viewport
 void begin_eye_family(void* renderer, void* canvas, void* view_family) {
     const auto caller = reinterpret_cast<std::uintptr_t>(CALLER_ADDRESS) - mod.game_base;
     const auto original = original_begin_family.load();
-    if (!mod.separate_right.enabled || caller != separate_eye::begin_family_return) {
+    if (!mod.separate_right.enabled || caller != mod.hooks.separate_eye->begin_family_return) {
         original(renderer, canvas, view_family);
         return;
     }
 
     auto& separate = mod.separate_right;
-    const separate_eye::Family family{view_family};
+    const auto& layout = *mod.hooks.separate_eye;
+    const separate_eye::Family family{view_family, layout};
     const auto number = frame_counter(mod.hooks.game_frame_counter);
     const void* viewport;
     const auto width = static_cast<int>(mod.render_width / 2);
@@ -922,16 +923,16 @@ void begin_eye_family(void* renderer, void* canvas, void* view_family) {
         viewport = frame->viewport;
     }
     const char* layout_error = nullptr;
-    if (!separate_eye::matches_object(view_family, mod.game_base, separate_eye::family_table)) {
+    if (!separate_eye::matches_object(view_family, mod.game_base, layout.family_table)) {
         layout_error = "SeparateRightEye skipped an unrecognized view family";
     } else if (family.target() != viewport ||
-               !separate_eye::matches_object(family.target(), mod.game_base, separate_eye::viewport_table)) {
+               !separate_eye::matches_object(family.target(), mod.game_base, layout.viewport_table)) {
         layout_error = "SeparateRightEye skipped a family targeting a different viewport";
-    } else if (!separate_eye::matches_object(family.scene(), mod.game_base, separate_eye::scene_table)) {
+    } else if (!separate_eye::matches_object(family.scene(), mod.game_base, layout.scene_table)) {
         layout_error = "SeparateRightEye skipped an unrecognized Unreal scene";
     } else if (family.count() != 2 || family.capacity() < 2 || !family.views() ||
-               !separate_eye::View{family.views()[0]}.matches(mod.game_base, view_family, 0, left_rect) ||
-               !separate_eye::View{family.views()[1]}.matches(mod.game_base, view_family, 1, right_rect)) {
+               !separate_eye::View{family.views()[0], layout}.matches(mod.game_base, view_family, 0, left_rect) ||
+               !separate_eye::View{family.views()[1], layout}.matches(mod.game_base, view_family, 1, right_rect)) {
         layout_error = "SeparateRightEye skipped unexpected player view rectangles, eye indices, or stereo passes";
     }
     if (layout_error) {
@@ -1201,15 +1202,15 @@ bool hook_context_method(void** slot, Function wrapper, std::atomic<Function>& o
 }
 
 bool hook_separate_eye() {
-    using namespace separate_eye;
-    if (!verify(mod.game_base, mod.hooks)) return false;
-    auto** renderer_slot = reinterpret_cast<void**>(mod.game_base + renderer_table) + begin_family_slot;
-    auto** create_slot = reinterpret_cast<void**>(mod.game_base + d3d11_rhi_table) + create_texture_slot;
-    if (*renderer_slot != reinterpret_cast<void*>(mod.game_base + begin_family_method) ||
-        *create_slot != reinterpret_cast<void*>(mod.game_base + create_texture_method)) return false;
+    if (!mod.hooks.separate_eye) return false;
+    const auto& layout = *mod.hooks.separate_eye;
+    auto** renderer_slot = reinterpret_cast<void**>(mod.game_base + layout.renderer_table) + layout.begin_family_slot;
+    auto** create_slot = reinterpret_cast<void**>(mod.game_base + layout.rhi_table) + layout.create_texture_slot;
+    if (*renderer_slot != reinterpret_cast<void*>(mod.game_base + layout.begin_family_method) ||
+        *create_slot != reinterpret_cast<void*>(mod.game_base + layout.create_texture_method)) return false;
     if (!hook_context_method(renderer_slot, &begin_eye_family, original_begin_family)) return false;
     if (!hook_context_method(create_slot, &create_eye_texture, original_create_eye_texture)) {
-        exchange_slot(renderer_slot, reinterpret_cast<void*>(mod.game_base + begin_family_method));
+        exchange_slot(renderer_slot, reinterpret_cast<void*>(mod.game_base + layout.begin_family_method));
         return false;
     }
     return true;
@@ -1304,7 +1305,7 @@ BOOL STDMETHODCALLTYPE set_multithread_protected(ID3D11Multithread* protection, 
 }
 
 void hook_context_protection() {
-    if (!mod.hooks.d3d11_present || !mod.restore_d3d11_callbacks) return;
+    if (!mod.game_present_ready.load(std::memory_order_acquire) || !mod.restore_d3d11_callbacks) return;
     if (SUCCEEDED(mod.game_context.As(&mod.context_protection))) {
         auto** table = *reinterpret_cast<void***>(mod.context_protection.Get());
         if (hook_context_method(table + set_multithread_protected_slot, &set_multithread_protected,
@@ -1350,7 +1351,7 @@ void inspect_game_draws(ContextStage stage) {
 
 void refresh_game_draws(ContextStage stage) {
     // Native D3D11 can rewrite the immediate context table when OpenXR changes its threading mode.
-    if (!mod.hooks.d3d11_present || !mod.slate_context) return;
+    if (!mod.game_present_ready.load(std::memory_order_acquire) || !mod.slate_context) return;
     const auto missing = missing_context_hooks(mod.slate_context, mod.render_ahead_requested);
     if (!missing && !mod.verbose_logging) return;
     if (!hook_game_draws(mod.slate_context) && !mod.logged_context_hook_failure) {
@@ -1454,7 +1455,7 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
         GetWindowThreadProcessId(description.OutputWindow, &pid);
         if (pid != GetCurrentProcessId() || description.BufferDesc.Width < 640) return;
         mod.game_window = description.OutputWindow;
-        if (mod.fullscreen_mirror && !mod.hooks.d3d11_present) request_fullscreen_mirror();
+        if (mod.fullscreen_mirror && !mod.game_present_ready.load(std::memory_order_acquire)) request_fullscreen_mirror();
     }
     if (description.OutputWindow != mod.game_window) return;
     if (mod.verbose_logging) {
@@ -1462,7 +1463,8 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
         inspect_game_draws(ContextStage::before_submission);
     }
     const bool captured_slate = mod.recording_slate.exchange(false, std::memory_order_acq_rel);
-    if (captured_slate && mod.hooks.d3d11_present && !slate_draw_hooks_installed(mod.slate_context)) {
+    const bool game_present = mod.game_present_ready.load(std::memory_order_acquire);
+    if (captured_slate && game_present && !slate_draw_hooks_installed(mod.slate_context)) {
         // A native context update can remove the callbacks midway through Slate replay.
         // Keep the capture open so OpenXR can reuse the previous complete panel image.
         mod.xr.discard_slate_draws();
@@ -1481,7 +1483,7 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
                 if (hook_slate_backbuffer() && hook_game_draws(mod.game_context.Get())) {
                     mod.slate_context = mod.game_context.Get();
                     hook_context_protection();
-                    mod.configured_frames = mod.xr.initialize(chain, mod.hooks.d3d11_present != 0) && configure_frame_pacing();
+                    mod.configured_frames = mod.xr.initialize(chain, game_present) && configure_frame_pacing();
                     if (mod.configured_frames && mod.world_ui_enabled)
                         log_message("Slate draws routed to a separate headset UI target");
                 } else {
@@ -1718,7 +1720,7 @@ void log_render_hooks(IDXGISwapChain* chain) {
                   installed, std::size(stereo_hooks), routed, slate_hooked);
     log_message(details);
 
-    if (mod.hooks.d3d11_present) {
+    if (mod.game_present_ready.load(std::memory_order_acquire)) {
         const auto* site = reinterpret_cast<const volatile LONG64*>(mod.game_base + mod.hooks.d3d11_present);
         log_message(*site == mod.render_checks.native_present_patch ? "Native D3D11 Present patch verified" :
                                                                      "Native D3D11 Present patch missing or replaced");
@@ -1965,19 +1967,30 @@ DWORD WINAPI initialize(void* module) {
     }
     mod.render_width = static_cast<UINT>(size.cx);
     mod.render_height = static_cast<UINT>(size.cy);
-    const bool wine = game::running_under_wine();
-    if (!(wine ? hook_dxgi(static_cast<HINSTANCE>(module)) : hook_game_present(base))) {
-        log_message("Could not attach the D3D11 presentation callbacks");
-        mod.xr.close();
-        return 1;
+    const bool game_present = hook_game_present(base);
+    if (!game_present) {
+        if (game::running_under_wine()) {
+            log_message(mod.hooks.d3d11_present ? "Could not patch Unreal's Present call. Trying the Proton DXGI hook" :
+                                                 "Unreal's Present call could not be verified. Trying the Proton DXGI hook");
+            if (!hook_dxgi(static_cast<HINSTANCE>(module))) {
+                log_message("Could not attach the Proton DXGI presentation callbacks");
+                mod.xr.close();
+                return 1;
+            }
+        } else {
+            log_message("Could not patch Unreal's D3D11 Present call");
+            mod.xr.close();
+            return 1;
+        }
     }
     if (separate_right_eye) {
-        if (build.original_build && hook_separate_eye()) {
+        if (hook_separate_eye()) {
             if (mod.render_ahead_requested) mod.separate_right.target_count = mod.separate_right.targets.size();
             mod.separate_right.enabled = true;
-            log_message("SeparateRightEye verified on Steam build 27623177. Waiting for the stereo viewport");
+            log_message("SeparateRightEye verified the renderer and view layout. Waiting for the stereo viewport");
         } else {
             log_message("SeparateRightEye is unavailable for this executable's renderer layout");
+            if (build.separate_eye_failure) log_message(build.separate_eye_failure);
         }
     }
     if (!hook_stereo(base)) {
@@ -1988,9 +2001,11 @@ DWORD WINAPI initialize(void* module) {
     log_message(build.original_build ? "Verified Motor Town stereo hooks for Steam build 27623177" :
                                        "Verified Motor Town stereo hooks by signature");
     log_message("Motor Town native stereo and D3D11 callbacks installed");
-    if (!wine) {
+    if (game_present) {
         log_message("Using Motor Town's D3D11 Present call for OpenXR submission");
         mod.game_present_ready.store(true, std::memory_order_release);
+    } else {
+        log_message("Using the Proton DXGI Present hook for OpenXR submission");
     }
     return 0;
 }
