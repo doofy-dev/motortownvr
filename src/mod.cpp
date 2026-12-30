@@ -150,18 +150,25 @@ struct StereoFrame {
     bool separate_eye_composed{};
 };
 
-struct SeparateRightEye {
-    std::mutex texture_mutex;
+struct SeparateEyeTarget {
     ComPtr<ID3D11Texture2D> texture;
     void* rhi_texture{};
-    std::optional<separate_eye::Target> target;
+    std::optional<separate_eye::Target> render_target;
     std::atomic_uint64_t queued_frame{};
+};
+
+struct SeparateRightEye {
+    std::mutex texture_mutex;
+    std::array<SeparateEyeTarget, 2> targets;
+    std::size_t target_count{1};
     std::atomic_bool enabled{};
     bool logged_waiting{};
+    bool logged_busy{};
     bool logged_layout_mismatch{};
     bool logged_enqueue{};
     bool logged_copy{};
     bool logged_missed_copy{};
+    bool logged_overlap{};
 };
 
 struct Mod {
@@ -812,7 +819,8 @@ void* create_eye_texture(void* rhi, void** output, void* commands, const void* d
 
     auto& separate = mod.separate_right;
     std::lock_guard lock(separate.texture_mutex);
-    if (separate.rhi_texture || !separate_eye_texture(native_texture(*output).Get(), mod.render_width, mod.render_height))
+    if (separate.targets[separate.target_count - 1].rhi_texture ||
+        !separate_eye_texture(native_texture(*output).Get(), mod.render_width, mod.render_height))
         return result;
 
     // FRHITextureCreateDesc on the viewport path has no initial data. Preserve
@@ -821,26 +829,69 @@ void* create_eye_texture(void* rhi, void** output, void* commands, const void* d
     std::memcpy(eye_desc.data(), description, eye_desc.size());
     const UINT eye_width = mod.render_width / 2;
     std::memcpy(eye_desc.data() + 0x24, &eye_width, sizeof(eye_width));
-    void* eye_texture{};
-    create(rhi, &eye_texture, commands, eye_desc.data());
-    auto native = native_texture(eye_texture);
-    if (eye_texture != *output && separate_eye_texture(native.Get(), eye_width, mod.render_height)) {
-        separate.rhi_texture = eye_texture;
-        separate.texture = std::move(native);
-        log_message("SeparateRightEye allocated an independent Unreal right-eye texture");
-    } else {
-        if (eye_texture && (InterlockedDecrement(&separate_eye::field<LONG>(eye_texture, 8)) & 0x3fffffff) == 0) {
-            std::bit_cast<void (*)(void*)>(mod.game_base + separate_eye::retire_texture_method)(eye_texture);
+    for (std::size_t i = 0; i < separate.target_count; ++i) {
+        auto& target = separate.targets[i];
+        if (target.rhi_texture) continue;
+        void* eye_texture{};
+        create(rhi, &eye_texture, commands, eye_desc.data());
+        auto native = native_texture(eye_texture);
+        if (eye_texture != *output && separate_eye_texture(native.Get(), eye_width, mod.render_height)) {
+            target.rhi_texture = eye_texture;
+            target.texture = std::move(native);
+            log_message("SeparateRightEye allocated an independent Unreal right-eye texture");
+        } else {
+            if (eye_texture && (InterlockedDecrement(&separate_eye::field<LONG>(eye_texture, 8)) & 0x3fffffff) == 0) {
+                std::bit_cast<void (*)(void*)>(mod.game_base + separate_eye::retire_texture_method)(eye_texture);
+            }
+            log_message("SeparateRightEye could not allocate a matching Unreal texture");
+            break;
         }
-        log_message("SeparateRightEye could not allocate a matching Unreal texture");
     }
     return result;
 }
 
-bool rendering_separate_eye() {
-    if (!mod.separate_right.enabled) return false;
-    const auto queued = mod.separate_right.queued_frame.load(std::memory_order_acquire);
-    return queued && queued == frame_counter(mod.hooks.render_frame_counter);
+SeparateEyeTarget* find_separate_eye(std::uint64_t number) {
+    if (!number) return nullptr;
+    auto& separate = mod.separate_right;
+    for (std::size_t i = 0; i < separate.target_count; ++i) {
+        auto& target = separate.targets[i];
+        if (target.queued_frame.load(std::memory_order_acquire) == number) return &target;
+    }
+    return nullptr;
+}
+
+SeparateEyeTarget* rendering_separate_eye() {
+    if (!mod.separate_right.enabled) return nullptr;
+    return find_separate_eye(frame_counter(mod.hooks.render_frame_counter));
+}
+
+SeparateEyeTarget* queue_separate_eye(std::uint64_t number, const void* viewport, int width, int height) {
+    auto& separate = mod.separate_right;
+    std::lock_guard lock(separate.texture_mutex);
+    const auto rendered = frame_counter(mod.hooks.render_frame_counter);
+    if (rendered > number) return nullptr;
+    bool allocated = false;
+    for (std::size_t i = 0; i < separate.target_count; ++i) {
+        auto& target = separate.targets[i];
+        if (!target.rhi_texture) continue;
+        allocated = true;
+        const auto queued = target.queued_frame.load(std::memory_order_acquire);
+        // The render counter advances on the ordered render queue. A lower
+        // frame has passed its copy point even if a loading screen skipped Present.
+        if (queued && queued >= rendered) continue;
+        if (!target.render_target)
+            target.render_target.emplace(mod.game_base, target.rhi_texture, viewport, width, height);
+        target.queued_frame.store(number, std::memory_order_release);
+        return &target;
+    }
+    if (!allocated && !separate.logged_waiting) {
+        log_message("SeparateRightEye is waiting for the Unreal viewport texture allocation");
+        separate.logged_waiting = true;
+    } else if (allocated && !separate.logged_busy) {
+        log_message("SeparateRightEye skipped a frame while its right-eye targets were in use");
+        separate.logged_busy = true;
+    }
+    return nullptr;
 }
 
 void begin_eye_family(void* renderer, void* canvas, void* view_family) {
@@ -854,20 +905,21 @@ void begin_eye_family(void* renderer, void* canvas, void* view_family) {
     auto& separate = mod.separate_right;
     const separate_eye::Family family{view_family};
     const auto number = frame_counter(mod.hooks.game_frame_counter);
-    const auto viewport = mod.scene_viewport.load(std::memory_order_acquire);
+    const void* viewport;
     const auto width = static_cast<int>(mod.render_width / 2);
     const auto height = static_cast<int>(mod.render_height);
     const separate_eye::Rect left_rect{0, 0, width, height};
     const separate_eye::Rect right_rect{width, 0, width * 2, height};
     {
         std::unique_lock lock(mod.mutex);
-        const auto& frame = mod.serial_frame;
-        if (!number || frame.number != number || !frame.views_valid || frame.rendered_eyes != 3 ||
-            !mod.independent_passes || separate.queued_frame.load(std::memory_order_relaxed) == number) {
+        const auto* frame = player_frame();
+        if (!number || !frame || frame->number != number || !frame->views_valid || frame->rendered_eyes != 3 ||
+            !mod.independent_passes || find_separate_eye(number)) {
             lock.unlock();
             original(renderer, canvas, view_family);
             return;
         }
+        viewport = frame->viewport;
     }
     const char* layout_error = nullptr;
     if (!separate_eye::matches_object(view_family, mod.game_base, separate_eye::family_table)) {
@@ -889,42 +941,32 @@ void begin_eye_family(void* renderer, void* canvas, void* view_family) {
         return;
     }
 
-    {
-        std::lock_guard lock(separate.texture_mutex);
-        if (separate.rhi_texture && !separate.target)
-            separate.target.emplace(mod.game_base, separate.rhi_texture, viewport, width, height);
-    }
-    if (!separate.target) {
-        if (!separate.logged_waiting) {
-            log_message("SeparateRightEye is waiting for the Unreal viewport texture allocation");
-            separate.logged_waiting = true;
-        }
+    auto* target = queue_separate_eye(number, viewport, width, height);
+    if (!target) {
         original(renderer, canvas, view_family);
         return;
     }
 
-    separate.queued_frame.store(number, std::memory_order_release);
-    family.submit_eyes(original, renderer, canvas, &*separate.target);
+    family.submit_eyes(original, renderer, canvas, &*target->render_target);
     if (!separate.logged_enqueue) {
         log_message("SeparateRightEye queued independent primary stereo passes for both eyes");
         separate.logged_enqueue = true;
     }
 }
 
-bool compose_separate_eye(ID3D11DeviceContext* context, ID3D11Texture2D* scene) {
+bool compose_separate_eye(ID3D11DeviceContext* context, ID3D11Texture2D* scene, const SeparateEyeTarget& target) {
     auto& separate = mod.separate_right;
-    std::lock_guard lock(separate.texture_mutex);
-    if (!separate.texture || !separate_eye_texture(scene, mod.render_width, mod.render_height)) return false;
+    if (!separate_eye_texture(scene, mod.render_width, mod.render_height)) return false;
 
     ComPtr<ID3D11Device> viewport_device;
     ComPtr<ID3D11Device> eye_device;
     scene->GetDevice(&viewport_device);
-    separate.texture->GetDevice(&eye_device);
+    target.texture->GetDevice(&eye_device);
     if (eye_device.Get() != viewport_device.Get()) return false;
 
     const UINT width = mod.render_width / 2;
     const D3D11_BOX source{0, 0, 0, width, mod.render_height, 1};
-    context->CopySubresourceRegion(scene, 0, width, 0, 0, separate.texture.Get(), 0, &source);
+    context->CopySubresourceRegion(scene, 0, width, 0, 0, target.texture.Get(), 0, &source);
     if (!separate.logged_copy) {
         log_message("SeparateRightEye copied the independent right-eye texture into the stereo output");
         separate.logged_copy = true;
@@ -1012,9 +1054,9 @@ void* slate_backbuffer(void* rhi, void** output, void* viewport) {
                                     mod.verbose_logging ? &mod.slate_scene_status : nullptr);
     if (!mod.scene_frame) return result;
 
-    if (rendering_separate_eye()) {
+    if (const auto* target = rendering_separate_eye()) {
         if (frame && frame->number == frame_counter(mod.hooks.render_frame_counter))
-            frame->separate_eye_composed = compose_separate_eye(mod.slate_context, mod.scene_frame.Get());
+            frame->separate_eye_composed = compose_separate_eye(mod.slate_context, mod.scene_frame.Get(), *target);
     } else if (mod.stereo_output.before_slate(mod.slate_context, mod.scene_frame.Get()) && !mod.logged_output_repair) {
         log_message("Recovered the right-eye scene output before Slate");
         mod.logged_output_repair = true;
@@ -1456,7 +1498,7 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
     } else {
         begin_matching_render_frame();
         const auto* frame = current_render_frame();
-        const bool separate_render = rendering_separate_eye();
+        auto* const separate_render = rendering_separate_eye();
         const bool separate_copy = frame && frame->separate_eye_composed;
         if (separate_render && !separate_copy && !mod.separate_right.logged_missed_copy) {
             log_message("SeparateRightEye missed the pre-Slate copy for a split frame");
@@ -1481,10 +1523,15 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
             log_message(missing);
         }
 
-        if (mod.render_ahead && complete && !mod.logged_render_overlap &&
-            frame_counter(mod.hooks.game_frame_counter) > frame->number) {
-            log_message("Verified overlapping game and render frames with both stereo views");
-            mod.logged_render_overlap = true;
+        if (mod.render_ahead && complete && frame_counter(mod.hooks.game_frame_counter) > frame->number) {
+            if (!mod.logged_render_overlap) {
+                log_message("Verified overlapping game and render frames with both stereo views");
+                mod.logged_render_overlap = true;
+            }
+            if (separate_copy && !mod.separate_right.logged_overlap) {
+                log_message("Verified RenderAhead and SeparateRightEye on the same overlapping stereo frame");
+                mod.separate_right.logged_overlap = true;
+            }
         }
         const auto scene = frame ? mod.scene_frame.Get() : nullptr;
         if (mod.verbose_logging || mod.stale_right_eye_fallback) {
@@ -1513,7 +1560,7 @@ void present_openxr(IDXGISwapChain* chain, UINT flags) {
         if (mod.verbose_logging) report_render_checks(chain, frame, complete);
         if (separate_render) {
             auto rendered = frame_counter(mod.hooks.render_frame_counter);
-            mod.separate_right.queued_frame.compare_exchange_strong(rendered, 0);
+            separate_render->queued_frame.compare_exchange_strong(rendered, 0);
         }
     }
     mod.serial_frame = {};
@@ -1925,9 +1972,8 @@ DWORD WINAPI initialize(void* module) {
         return 1;
     }
     if (separate_right_eye) {
-        if (render_ahead) {
-            log_message("SeparateRightEye requires RenderAhead=0");
-        } else if (build.original_build && hook_separate_eye()) {
+        if (build.original_build && hook_separate_eye()) {
+            if (mod.render_ahead_requested) mod.separate_right.target_count = mod.separate_right.targets.size();
             mod.separate_right.enabled = true;
             log_message("SeparateRightEye verified on Steam build 27623177. Waiting for the stereo viewport");
         } else {
